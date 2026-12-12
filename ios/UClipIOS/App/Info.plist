@@ -26,8 +26,6 @@
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>uclip connects directly to your Linux peer over Tailscale to sync clipboard text.</string>
