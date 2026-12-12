@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -184,6 +185,12 @@ func runDaemon(ctx context.Context, c *cli.Command) error {
 		engine.AddTransport(rt)
 		rt.Start(ctx)
 	}
+
+	// Phone bridges run inside this service and stop with it.
+	var phones sync.WaitGroup
+	defer phones.Wait()
+	startAndroid(ctx, cfg, engine, logger, &phones)
+	startIPhone(ctx, cfg, logger, &phones)
 
 	logger.Printf("uclip %s started on %s (%s) mode=%s encrypted=%v",
 		usync.Version, cfg.DeviceName, runtime.GOOS, cfg.Mode, cipher != nil)
@@ -438,7 +445,8 @@ func runDoctor(ctx context.Context, _ *cli.Command) error {
 	}
 
 	if runtime.GOOS == "linux" {
-		fmt.Println("[INFO] For native iPhone sync over USB or local Wi-Fi, check journalctl --user -u uclip-iphone -n 20.")
+		fmt.Println("[INFO] For native iPhone sync over USB or local Wi-Fi, check journalctl --user -u uclip -n 20.")
+		fmt.Println("[INFO] For Android sync over adb, check journalctl --user -u uclip -n 20.")
 	}
 
 	disc := tailscale.NewDiscoverer()

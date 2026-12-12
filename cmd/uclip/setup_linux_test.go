@@ -41,18 +41,74 @@ func TestSetupIPhone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{
-		"uclip":        unitArg(bin) + " up",
-		"uclip-iphone": unitArg(bin) + " iphone --wifi",
-	} {
-		unit, err := os.ReadFile(filepath.Join(home, "config/systemd/user", name+".service"))
-		if err != nil || !strings.Contains(string(unit), want) || strings.Contains(string(unit), "--pair") {
-			t.Fatalf("unexpected %s unit: %s (%v)", name, unit, err)
-		}
+	unit, err := os.ReadFile(filepath.Join(home, "config/systemd/user/uclip.service"))
+	if err != nil || !strings.Contains(string(unit), unitArg(bin)+" up") {
+		t.Fatalf("unexpected uclip unit: %s (%v)", unit, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "config/systemd/user/uclip-iphone.service")); !os.IsNotExist(err) {
+		t.Fatalf("iPhone sync should run inside the daemon, not its own unit: %v", err)
+	}
+	if settings, err := os.ReadFile(iphoneSettingsPath()); err != nil || !strings.Contains(string(settings), `"wifi":true`) {
+		t.Fatalf("unexpected iPhone settings: %s (%v)", settings, err)
 	}
 	calls, err := os.ReadFile(filepath.Join(home, "calls"))
-	if err != nil || !strings.Contains(string(calls), "--user restart") {
+	if err != nil || !strings.Contains(string(calls), "--user restart uclip.service") {
 		t.Fatalf("unexpected setup commands: %s (%v)", calls, err)
+	}
+}
+
+func TestSetupRetiresIPhoneUnit(t *testing.T) {
+	home := setupHome(t)
+	if err := installFile(pairingPath(), []byte("saved\n")); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(home, "config/systemd/user/uclip-iphone.service")
+	if err := installFile(old, []byte("[Service]\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI("setup", "--iphone", "--reuse"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("old iPhone unit kept: %v", err)
+	}
+	calls, err := os.ReadFile(filepath.Join(home, "calls"))
+	if err != nil || !strings.Contains(string(calls), "disable --now --quiet uclip-iphone.service") {
+		t.Fatalf("old iPhone service not stopped: %s (%v)", calls, err)
+	}
+}
+
+func TestSetupAndroidReuse(t *testing.T) {
+	home := setupHome(t)
+	if err := os.WriteFile(filepath.Join(home, "bin", "adb"), []byte("#!/bin/sh\necho \"adb $@\" >> \"$HOME/calls\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI("setup", "--android", "--reuse"); err == nil || !strings.Contains(err.Error(), "no saved pairing") {
+		t.Fatalf("want missing pairing error, got %v", err)
+	}
+	if err := installFile(androidPairingPath(), []byte(`{"serial":"R5CT0000000"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI("setup", "--android", "--wifi", "--reuse"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "config/systemd/user/uclip-android.service")); !os.IsNotExist(err) {
+		t.Fatalf("Android sync should run inside the daemon, not its own unit: %v", err)
+	}
+	unit, err := os.ReadFile(filepath.Join(home, "config/systemd/user/uclip.service"))
+	if err != nil || !strings.Contains(string(unit), unitArg("UCLIP_ADB="+filepath.Join(home, "bin", "adb"))) {
+		t.Fatalf("daemon unit lacks adb path: %s (%v)", unit, err)
+	}
+	calls, err := os.ReadFile(filepath.Join(home, "calls"))
+	if err != nil || strings.Contains(string(calls), "adb") || !strings.Contains(string(calls), "--user restart uclip.service") {
+		t.Fatalf("unexpected setup commands: %s (%v)", calls, err)
+	}
+}
+
+func TestSetupRejectsBothPhones(t *testing.T) {
+	setupHome(t)
+	if err := runCLI("setup", "--iphone", "--android"); err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Fatalf("want usage error, got %v", err)
 	}
 }
 
