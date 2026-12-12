@@ -16,6 +16,11 @@ targets:
   UClipIOS:
     type: application
     platform: iOS
+    attributes:
+      ProvisioningStyle: Automatic
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
     sources:
       - path: App
         excludes:
@@ -40,6 +45,11 @@ targets:
   UClipKeyboard:
     type: app-extension
     platform: iOS
+    attributes:
+      ProvisioningStyle: Automatic
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
     sources:
       - path: Keyboard
         excludes:
