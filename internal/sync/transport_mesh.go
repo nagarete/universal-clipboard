@@ -450,6 +450,10 @@ func (m *MeshTransport) routes() http.Handler {
 		mux.HandleFunc("POST /v1/ios/push", m.handleIOSPush)
 		mux.HandleFunc("GET /v1/ios/stream", m.handleIOSStream)
 	}
+	if m.cfg.AndroidEnabled {
+		mux.HandleFunc("POST /v1/android/push", m.handleAndroidPush)
+		mux.HandleFunc("GET /v1/android/stream", m.handleIOSStream)
+	}
 	return mux
 }
 
@@ -602,6 +606,15 @@ func (m *MeshTransport) handleIOSStream(w http.ResponseWriter, r *http.Request) 
 }
 
 func (m *MeshTransport) handleIOSPush(w http.ResponseWriter, r *http.Request) {
+	m.handlePhonePush(w, r, "ios-coredevice", "ios", "iPhone (CoreDevice)")
+}
+
+func (m *MeshTransport) handleAndroidPush(w http.ResponseWriter, r *http.Request) {
+	m.handlePhonePush(w, r, "android-adb", "android", "Android (ADB)")
+}
+
+// The origin keeps each phone bridge from receiving its own copies back.
+func (m *MeshTransport) handlePhonePush(w http.ResponseWriter, r *http.Request, device, platform, origin string) {
 	if !isLoopback(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -621,7 +634,7 @@ func (m *MeshTransport) handleIOSPush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	item := &protocol.ClipboardItem{Kind: protocol.KindText, Data: data}
-	item.Finalize("ios-coredevice", "ios", "iPhone (CoreDevice)")
+	item.Finalize(device, platform, origin)
 	if _, err := m.engine.HandleRemoteItem(r.Context(), item, true); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

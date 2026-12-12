@@ -16,6 +16,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/term"
 
+	"github.com/narasaka/universal-clipboard/internal/android"
 	"github.com/narasaka/universal-clipboard/internal/clipboard"
 	"github.com/narasaka/universal-clipboard/internal/config"
 	"github.com/narasaka/universal-clipboard/internal/iphone"
@@ -324,7 +325,7 @@ func restartUpgradedServices(bin string) error {
 // setupAndroid pairs the phone unless reusing a saved pairing. The daemon
 // runs Android sync from then on.
 func setupAndroid(ctx context.Context, wifi, reuse bool) error {
-	if _, err := exec.LookPath(adbPath()); err != nil {
+	if _, err := exec.LookPath(android.ADBPath()); err != nil {
 		return fmt.Errorf("install adb for Android sync (sudo pacman -S android-tools): %w", err)
 	}
 	if reuse {
@@ -334,7 +335,11 @@ func setupAndroid(ctx context.Context, wifi, reuse bool) error {
 		return nil
 	}
 	fmt.Println("Only allow USB debugging for a computer you trust.")
-	return pairAndroid(ctx, wifi)
+	pairing, err := android.Pair(ctx, wifi)
+	if err != nil {
+		return err
+	}
+	return saveAndroidPairing(pairing)
 }
 
 // pairedAdb returns the absolute adb path when an Android phone is paired.
@@ -342,7 +347,7 @@ func pairedAdb() (string, bool) {
 	if _, err := loadAndroidPairing(); err != nil {
 		return "", false
 	}
-	bin, err := exec.LookPath(adbPath())
+	bin, err := exec.LookPath(android.ADBPath())
 	if err != nil {
 		return "", false
 	}

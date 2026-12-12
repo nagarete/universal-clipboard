@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuild android/uclip-server.dex. Needs a JDK and the Android SDK
+# Rebuild internal/android/uclip-server.dex. Needs a JDK and the Android SDK
 # (any platform jar plus build-tools for d8).
 set -eu
 cd "$(dirname "$0")"
@@ -13,4 +13,4 @@ javac -source 11 -target 11 -nowarn -classpath "$JAR" -d "$OUT/stubs" stubs/andr
 javac -source 11 -target 11 -nowarn -classpath "$JAR:$OUT/stubs" -d "$OUT/classes" src/dev/uclip/*.java
 "$D8" --release --min-api 29 --lib "$JAR" --classpath "$OUT/stubs" --output "$OUT" $(find "$OUT/classes" -name '*.class')
 cp "$OUT/classes.dex" ../uclip-server.dex
-echo "wrote android/uclip-server.dex"
+echo "wrote internal/android/uclip-server.dex"

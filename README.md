@@ -62,7 +62,7 @@ uclip setup --android --wifi
 
 For **USB only**, omit `--wifi`. With `--wifi`, setup runs `adb tcpip 5555` and saves the phone's address. Android turns this off when the phone restarts, so plug it in and rerun `uclip setup --android --wifi` after a reboot. If you prefer Android 11+ **Wireless debugging**, pair once with `adb pair` and use `uclip setup --android` without `--wifi`. UClip picks the phone up over any adb connection, matched by its serial number.
 
-Android sync runs inside the main `uclip` service, so there is no separate service. Each time the phone connects, UClip copies a small [clipboard helper](android/server/src/dev/uclip/Server.java) to `/data/local/tmp` and runs it as the adb shell user, the same way scrcpy does. The shell user may read the clipboard in the background. Nothing is installed on the phone, and the helper stops when the connection closes.
+Android sync runs inside the main `uclip` service, so there is no separate service. Each time the phone connects, UClip copies a small [clipboard helper](internal/android/server/src/dev/uclip/Server.java) to `/data/local/tmp` and runs it as the adb shell user, the same way scrcpy does. The shell user may read the clipboard in the background. Nothing is installed on the phone, and the helper stops when the connection closes. Like the iPhone bridge, the [Android bridge](internal/android) pushes phone copies to `/v1/android/push` and receives new desktop copies from `/v1/android/stream`. Both endpoints accept only loopback connections.
 
 On Android 12 and newer, the phone shows **Shell pasted from your clipboard** once for each new copy UClip picks up. To hide it, turn off **Settings → Privacy → Show clipboard access**, or run `adb shell settings put secure clipboard_show_access_notifications 0`. This hides the notice for every app, not just UClip. Follow the connection with
 
@@ -170,4 +170,4 @@ Desktop sync also supports experimental image and file transfers with `uclip up 
 
 ## Development
 
-`make build` produces `dist/uclip`. The Android helper ships prebuilt as `android/uclip-server.dex`. After changing its Java source, run `make android-server`, which needs a JDK and the Android SDK. Run `make test` for the full Go test suite with race detection or `make test-iphone` for just the bridge tests. Both use simulated devices and require no phone.
+`make build` produces `dist/uclip`. The Android helper ships prebuilt as `internal/android/uclip-server.dex`. After changing its Java source, run `make android-server`, which needs a JDK and the Android SDK. Run `make test` for the full Go test suite with race detection, or `make test-iphone` or `make test-android` for one bridge's tests. Both use simulated devices and require no phone.

@@ -189,7 +189,7 @@ func runDaemon(ctx context.Context, c *cli.Command) error {
 	// Phone bridges run inside this service and stop with it.
 	var phones sync.WaitGroup
 	defer phones.Wait()
-	startAndroid(ctx, cfg, engine, logger, &phones)
+	startAndroid(ctx, cfg, logger, &phones)
 	startIPhone(ctx, cfg, logger, &phones)
 
 	logger.Printf("uclip %s started on %s (%s) mode=%s encrypted=%v",
