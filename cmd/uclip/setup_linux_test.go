@@ -78,6 +78,41 @@ func TestSetupRetiresIPhoneUnit(t *testing.T) {
 	}
 }
 
+// Upgrading from the separate iPhone service must keep its Wi-Fi choice,
+// whichever setup removes the old unit.
+func TestSetupKeepsOldIPhoneWifi(t *testing.T) {
+	for _, tc := range []struct {
+		name, execStart string
+		args            []string
+		want            string
+	}{
+		{"desktop setup keeps Wi-Fi", `"/home/maya/go/bin/uclip" iphone --wifi`, []string{"setup"}, `"wifi":true`},
+		{"desktop setup keeps USB only", `"/home/maya/go/bin/uclip" iphone`, []string{"setup"}, `"wifi":false`},
+		{"iPhone setup choice wins", `"/home/maya/go/bin/uclip" iphone --wifi`, []string{"setup", "--iphone", "--reuse"}, `"wifi":false`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupHome(t)
+			if err := installFile(pairingPath(), []byte("saved\n")); err != nil {
+				t.Fatal(err)
+			}
+			old := filepath.Join(home, "config/systemd/user/uclip-iphone.service")
+			if err := installFile(old, []byte("[Service]\nExecStart=:"+tc.execStart+"\nRestart=always\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := runCLI(tc.args...); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(old); !os.IsNotExist(err) {
+				t.Fatalf("old iPhone unit kept: %v", err)
+			}
+			settings, err := os.ReadFile(iphoneSettingsPath())
+			if err != nil || !strings.Contains(string(settings), tc.want) {
+				t.Fatalf("iphone.json = %s (%v), want %s", settings, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestSetupAndroidReuse(t *testing.T) {
 	home := setupHome(t)
 	if err := os.WriteFile(filepath.Join(home, "bin", "adb"), []byte("#!/bin/sh\necho \"adb $@\" >> \"$HOME/calls\"\n"), 0755); err != nil {

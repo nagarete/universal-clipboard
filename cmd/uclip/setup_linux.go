@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -363,11 +364,32 @@ func removeIPhoneUnit() error {
 		return err
 	}
 	unit := filepath.Join(dir, "systemd", "user", "uclip-iphone.service")
-	if _, err := os.Stat(unit); os.IsNotExist(err) {
+	data, err := os.ReadFile(unit)
+	if os.IsNotExist(err) {
 		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// The old unit held the Wi-Fi choice as "uclip iphone --wifi". Keep it,
+	// unless iPhone setup has just saved a new choice.
+	if _, err := os.Stat(iphoneSettingsPath()); os.IsNotExist(err) {
+		settings, _ := json.Marshal(iphoneSettings{WiFi: unitUsesWifi(string(data))})
+		if err := installFile(iphoneSettingsPath(), append(settings, '\n')); err != nil {
+			return err
+		}
 	}
 	if err := runCommand("systemctl", "--user", "disable", "--now", "--quiet", "uclip-iphone.service"); err != nil {
 		return err
 	}
 	return os.Remove(unit)
+}
+
+func unitUsesWifi(unit string) bool {
+	for _, line := range strings.Split(unit, "\n") {
+		if strings.HasPrefix(line, "ExecStart=") && slices.Contains(strings.Fields(line), "--wifi") {
+			return true
+		}
+	}
+	return false
 }
