@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/narasaka/universal-clipboard/internal/config"
 )
 
 func setupHome(t *testing.T) string {
@@ -296,5 +298,78 @@ func TestUpgradeLeavesOtherPhoneServiceAlone(t *testing.T) {
 	want := filepath.Join(home, "bin", "systemctl") + " --user try-restart uclip.service --job-mode=ignore-dependencies\n"
 	if err != nil || string(got) != want {
 		t.Fatalf("unexpected action: %q, %v", got, err)
+	}
+}
+
+func TestPausePhones(t *testing.T) {
+	home := setupHome(t)
+	ctl := `#!/bin/sh
+case "$2" in
+  show) echo "$LOAD_STATE" ;;
+  is-enabled) test "$PHONE_ENABLED" = yes ;;
+  *) echo "$@" >> "$HOME/actions" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(home, "bin", "systemctl"), []byte(ctl), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOAD_STATE", "loaded")
+	t.Setenv("PHONE_ENABLED", "no")
+	enabled := func() (bool, bool) {
+		t.Helper()
+		cfg, err := config.Load(config.DefaultPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.IPhoneEnabled, cfg.AndroidEnabled
+	}
+
+	if err := runCLI("stop", "--android"); err != nil {
+		t.Fatal(err)
+	}
+	if phone, droid := enabled(); !phone || droid {
+		t.Fatalf("after stop --android: iphone=%v android=%v", phone, droid)
+	}
+	if err := runCLI("stop", "--iphone", "--android"); err != nil {
+		t.Fatal(err)
+	}
+	if phone, droid := enabled(); phone || droid {
+		t.Fatalf("after stop --iphone --android: iphone=%v android=%v", phone, droid)
+	}
+	if err := runCLI("start", "--iphone"); err != nil {
+		t.Fatal(err)
+	}
+	if phone, droid := enabled(); !phone || droid {
+		t.Fatalf("after start --iphone: iphone=%v android=%v", phone, droid)
+	}
+	// Stopping a phone must not start a stopped service; starting one may.
+	want := `--user try-restart uclip.service
+--user try-restart uclip.service
+--user restart uclip.service
+`
+	if got, err := os.ReadFile(filepath.Join(home, "actions")); err != nil || string(got) != want {
+		t.Fatalf("unexpected systemctl actions: %s (%v)", got, err)
+	}
+
+	// The old separate iPhone service ignores the setting, so refuse.
+	t.Setenv("PHONE_ENABLED", "yes")
+	if err := runCLI("stop", "--iphone"); err == nil || !strings.Contains(err.Error(), "uclip setup --iphone --reuse") {
+		t.Fatalf("want migration hint, got %v", err)
+	}
+	if phone, _ := enabled(); !phone {
+		t.Fatal("refused pause still changed the setting")
+	}
+
+	// Without a service, only the setting changes.
+	t.Setenv("PHONE_ENABLED", "no")
+	t.Setenv("LOAD_STATE", "not-found")
+	if err := runCLI("start", "--android"); err != nil {
+		t.Fatal(err)
+	}
+	if _, droid := enabled(); !droid {
+		t.Fatal("start --android without a service did not save the setting")
+	}
+	if got, _ := os.ReadFile(filepath.Join(home, "actions")); string(got) != want {
+		t.Fatalf("systemctl called without a service: %s", got)
 	}
 }

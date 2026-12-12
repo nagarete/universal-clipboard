@@ -50,8 +50,12 @@ func command() *cli.Command {
 			{Name: "upgrade", Usage: "Install the latest stable UClip release using Go", Action: runUpgrade,
 				Flags: []cli.Flag{&cli.BoolFlag{Name: "check", Usage: "Check for a newer release without installing it"}},
 			},
-			{Name: "start", Usage: "Resume background sync without pairing again", Action: runService},
-			{Name: "stop", Usage: "Stop background sync until you start it or log in again", Action: runService},
+			{Name: "start", Usage: "Resume background sync without pairing again", Action: runService,
+				Flags: phoneFlags("resume only iPhone sync", "resume only Android sync"),
+			},
+			{Name: "stop", Usage: "Stop background sync until you start it or log in again", Action: runService,
+				Flags: phoneFlags("pause only iPhone sync, also after login", "pause only Android sync, also after login"),
+			},
 			{
 				Name: "up", Aliases: []string{"daemon", "run"}, Usage: "Run sync in the foreground (Ctrl+C to stop)", Action: runDaemon,
 				Flags: []cli.Flag{

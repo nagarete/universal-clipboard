@@ -72,7 +72,7 @@ journalctl --user -u uclip -f
 
 Once you see **android: connected via USB, ready for copy and paste** (or Wi-Fi), copy a sentence on the phone and paste it into a Linux editor. Try a different sentence in the other direction.
 
-To pause only Android sync, set `android_enabled` to `false` in `~/.config/uclip/config.json` and run `systemctl --user restart uclip`. Set it back to `true` and restart to resume.
+To pause only Android sync, run `uclip stop --android`. Run `uclip start --android` to resume.
 
 `uclip upgrade` keeps the pairing, which lives in `~/.config/uclip/android.json`. To revoke access, turn off **USB debugging** or tap **Revoke USB debugging authorizations** on the phone.
 
@@ -84,14 +84,16 @@ To pause only Android sync, set `android_enabled` to `false` in `~/.config/uclip
 
 Run `uclip stop` to stop background sync, including iPhone and Android sync. Run `uclip start` to resume without pairing again. Both commands leave your login settings and any standalone relay unchanged. If you started `uclip up` in the foreground, press **Ctrl+C** in that terminal.
 
+To pause one phone and keep the rest syncing, run `uclip stop --iphone` or `uclip stop --android`. Resume it with `uclip start --iphone` or `uclip start --android`. Unlike `uclip stop`, the pause stays in effect after you log in again, because it sets `iphone_enabled` or `android_enabled` in `~/.config/uclip/config.json`.
+
 ### Manage iPhone sync
 
 | Task | Run on Linux |
 | --- | --- |
 | Check the service | `systemctl --user status uclip` |
 | View recent connection messages | `journalctl --user -u uclip -n 20` |
-| Pause iPhone sync | Set `iphone_enabled` to `false` in `~/.config/uclip/config.json`, then `systemctl --user restart uclip` |
-| Resume iPhone sync | Set `iphone_enabled` back to `true`, then `systemctl --user restart uclip` |
+| Pause iPhone sync | `uclip stop --iphone` |
+| Resume iPhone sync | `uclip start --iphone` |
 
 To enable wireless access for the first time, connect the phone by USB and run `uclip setup --iphone --wifi`.
 
@@ -115,7 +117,7 @@ Earlier versions ran iPhone sync as a separate `uclip-iphone` service. `uclip up
 - **Waiting for the paired iPhone.** Unlock the phone and try USB. Reconnect the cable if you installed `usbmuxd` while connected. For Wi-Fi, check that the network allows Bonjour and connections between devices.
 - **A copy was missed.** Try fresh plain text. The helper skips images, files, some rich items, and anything copied while disconnected. Reconnecting leaves both existing clipboards alone.
 - **The pasteboard service is missing.** The helper tries to mount a Developer Disk Image. It caches verified images from [DeveloperDiskImage](https://github.com/doronz88/DeveloperDiskImage) and may send device identifiers and a nonce to Apple for signing. An older mounted image may require updating.
-- **The helper cannot reach UClip.** Check `uclip status` and ensure `iphone_enabled` is `true` in `~/.config/uclip/config.json`. Rerun setup after changing the setting.
+- **The helper cannot reach UClip.** Check `uclip status` and run `uclip start --iphone` in case iPhone sync is paused.
 
 The [Go bridge](internal/iphone) uses [go-ios](https://github.com/danielpaulus/go-ios) for device protocols and a userspace CoreDevice tunnel to access the pasteboard over USB or local Wi-Fi. It pushes phone copies to `/v1/ios/push` and receives new desktop copies from `/v1/ios/stream`. Both endpoints accept only loopback connections. The helper tracks clipboard revisions to avoid sending its own writes back to Linux.
 
@@ -152,8 +154,9 @@ Generate a shared secret once with `uclip keygen`. On each desktop, set `mode`, 
 ```bash
 uclip version       # Print the installed CLI version
 uclip setup --help  # Show service setup options
-uclip start         # Resume background sync
+uclip start         # Resume background sync (--iphone or --android: resume one phone)
 uclip stop          # Stop background sync until started again or next login
+                    # (--iphone or --android: pause one phone, also after login)
 uclip up            # Run sync in the foreground (Ctrl+C to stop)
 uclip status        # Show daemon health, peers, and sync counts
 uclip peers         # List Tailscale peers

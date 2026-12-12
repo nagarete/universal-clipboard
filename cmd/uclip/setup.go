@@ -30,10 +30,20 @@ func setupComplete(message string, commands ...string) {
 
 var errNoService = errors.New("no UClip background service installed")
 
+func phoneFlags(iphoneUsage, androidUsage string) []cli.Flag {
+	return []cli.Flag{
+		&cli.BoolFlag{Name: "iphone", Usage: iphoneUsage},
+		&cli.BoolFlag{Name: "android", Usage: androidUsage},
+	}
+}
+
 func runService(_ context.Context, c *cli.Command) error {
 	action := c.Name
 	if c.NArg() != 0 {
-		return fmt.Errorf("usage: uclip %s", action)
+		return fmt.Errorf("usage: uclip %s [--iphone] [--android]", action)
+	}
+	if phone, droid := c.Bool("iphone"), c.Bool("android"); phone || droid {
+		return setPhoneSync(action, phone, droid)
 	}
 	if err := manageService(action); errors.Is(err, errNoService) {
 		if action == "stop" {

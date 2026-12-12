@@ -323,6 +323,61 @@ func restartUpgradedServices(bin string) error {
 	return runCommand("systemctl", args...)
 }
 
+// setPhoneSync pauses or resumes one phone by saving iphone_enabled or
+// android_enabled, then restarts the service so it takes effect. stop
+// leaves a stopped service stopped; start starts it.
+func setPhoneSync(action string, phone, droid bool) error {
+	enable := action == "start"
+	if phone && exec.Command("systemctl", "--user", "is-enabled", "--quiet", "uclip-iphone.service").Run() == nil {
+		return errors.New("iPhone sync still runs in the separate uclip-iphone service. Run uclip setup --iphone --reuse (add --wifi if you use it) first")
+	}
+	path := config.DefaultPath()
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	var names, flags []string
+	if phone {
+		cfg.IPhoneEnabled = enable
+		names, flags = append(names, "iPhone"), append(flags, "--iphone")
+	}
+	if droid {
+		cfg.AndroidEnabled = enable
+		names, flags = append(names, "Android"), append(flags, "--android")
+	}
+	if err := config.Save(path, cfg); err != nil {
+		return err
+	}
+	what := strings.Join(names, " and ") + " sync"
+	state, err := exec.Command("systemctl", "--user", "show", "--property=LoadState", "--value", "uclip.service").Output()
+	if err != nil {
+		return fmt.Errorf("check UClip user service: %w", err)
+	}
+	if strings.TrimSpace(string(state)) == "not-found" {
+		onOff := "off"
+		if enable {
+			onOff = "on"
+		}
+		fmt.Printf("Saved %s as %s. Run uclip setup to start background sync.\n", what, onOff)
+		return nil
+	}
+	restart := "try-restart"
+	if enable {
+		restart = "restart"
+	}
+	if err := runCommand("systemctl", "--user", restart, "uclip.service"); err != nil {
+		return err
+	}
+	if enable {
+		fmt.Println(successTitle(what + " resumed."))
+		fmt.Println("  Check sync with uclip status.")
+	} else {
+		fmt.Println(successTitle(what + " paused."))
+		fmt.Printf("  It stays paused after login. Resume with uclip start %s.\n", strings.Join(flags, " "))
+	}
+	return nil
+}
+
 // setupAndroid pairs the phone unless reusing a saved pairing. The daemon
 // runs Android sync from then on.
 func setupAndroid(ctx context.Context, wifi, reuse bool) error {
