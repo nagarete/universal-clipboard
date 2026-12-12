@@ -74,13 +74,25 @@ struct ClipboardSyncClient {
     }
 
     /// Pushes plain UTF-8 text directly to Linux (and any other peers connected to it).
-    func pushText(_ text: String, origin: String = UIDevice.current.name) async throws {
+    func pushText(_ text: String, origin: String? = nil) async throws {
         guard !text.isEmpty, let body = text.data(using: .utf8) else {
             throw SyncError.emptyClipboard
         }
+        let rawOrigin: String
+        if let origin {
+            rawOrigin = origin
+        } else {
+            rawOrigin = await MainActor.run { UIDevice.current.name }
+        }
+        let asciiOrigin = rawOrigin
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .filter { $0.isASCII && !$0.isNewline }
+        let safeOrigin = asciiOrigin.isEmpty ? "iPhone" : asciiOrigin
+
         var req = try authorizedRequest(path: "/v1/ios/push", method: "POST", timeout: 6)
         req.setValue("text/plain;charset=utf-8", forHTTPHeaderField: "Content-Type")
-        req.setValue(origin, forHTTPHeaderField: "X-Uclip-Origin")
+        req.setValue(safeOrigin, forHTTPHeaderField: "X-Uclip-Origin")
         req.httpBody = body
 
         let (_, response) = try await URLSession.shared.data(for: req)

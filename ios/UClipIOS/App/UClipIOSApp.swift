@@ -71,23 +71,23 @@ struct ContentView: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onChange(of: peerURL) { _, v in SharedSettings.shared.peerURL = v }
+                        .onValueChange(of: peerURL) { SharedSettings.shared.peerURL = $0 }
 
                     SecureField("Auth Token (optional on same Tailnet)", text: $authToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onChange(of: authToken) { _, v in SharedSettings.shared.authToken = v }
+                        .onValueChange(of: authToken) { SharedSettings.shared.authToken = $0 }
 
                     Toggle("Auto-pull when opening app", isOn: $autoPullOnOpen)
-                        .onChange(of: autoPullOnOpen) { _, v in SharedSettings.shared.autoPullOnAppOpen = v }
+                        .onValueChange(of: autoPullOnOpen) { SharedSettings.shared.autoPullOnAppOpen = $0 }
                 }
 
                 Section("Custom Keyboard (UClipKeyboard)") {
                     Toggle("Auto-send iPhone clipboard when keyboard opens", isOn: $autoPushOnKeyboard)
-                        .onChange(of: autoPushOnKeyboard) { _, v in SharedSettings.shared.autoPushOnKeyboardOpen = v }
+                        .onValueChange(of: autoPushOnKeyboard) { SharedSettings.shared.autoPushOnKeyboardOpen = $0 }
 
                     Toggle("Switch back to Apple keyboard after pasting", isOn: $autoSwitchBack)
-                        .onChange(of: autoSwitchBack) { _, v in SharedSettings.shared.autoSwitchBackAfterPaste = v }
+                        .onValueChange(of: autoSwitchBack) { SharedSettings.shared.autoSwitchBackAfterPaste = $0 }
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("One-time iOS Setup:")
@@ -102,7 +102,7 @@ struct ContentView: View {
             }
             .navigationTitle("uclip")
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onValueChange(of: scenePhase) { phase in
             if phase == .active && autoPullOnOpen {
                 Task { await pullFromLinux() }
             }
@@ -164,5 +164,18 @@ struct ContentView: View {
             }
         }
         return nil
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func onValueChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            onChange(of: value, perform: action)
+        }
     }
 }
