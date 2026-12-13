@@ -16,6 +16,16 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: make build-all
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      # The race detector needs cgo, which this runner does not set up.
+      - run: go test ./...
   android-helper:
     runs-on: ubuntu-latest
     steps:
