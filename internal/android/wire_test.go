@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -75,7 +76,8 @@ func TestDirectApproval(t *testing.T) {
 		t.Fatal("wrong public modulus")
 	}
 	st, err := os.Stat(filepath.Join(home, "uclip", "android.key"))
-	if err != nil || st.Mode().Perm() != 0600 {
+	// Windows keeps the file private through the profile's permissions.
+	if err != nil || runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
 		t.Fatalf("private identity: %v %v", st, err)
 	}
 	client, phone = wirePair(t)
