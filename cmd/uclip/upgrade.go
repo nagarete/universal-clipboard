@@ -92,6 +92,9 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 		return fmt.Errorf("build UClip %s: %w", latest, err)
 	}
 	candidate := filepath.Join(stage, "uclip")
+	if runtime.GOOS == "windows" {
+		candidate += ".exe"
+	}
 	info, err := buildinfo.ReadFile(candidate)
 	if err != nil || info.Path != commandPath || info.Main.Path != modulePath || info.Main.Version != latest {
 		return fmt.Errorf("could not verify the UClip %s build", latest)
@@ -99,7 +102,19 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	if now, err := os.Stat(bin); err != nil || !os.SameFile(original, now) {
 		return errors.New("UClip changed during upgrade. Run uclip version to check the installed release")
 	}
-	if err := os.Rename(candidate, bin); err != nil {
+	// Windows cannot replace a running executable, but it can rename one.
+	// This process still runs the old copy, so the next upgrade removes it.
+	if runtime.GOOS == "windows" {
+		old := bin + ".old"
+		os.Remove(old)
+		if err := os.Rename(bin, old); err != nil {
+			return fmt.Errorf("replace %s: %w", bin, err)
+		}
+		if err := os.Rename(candidate, bin); err != nil {
+			os.Rename(old, bin)
+			return fmt.Errorf("replace %s: %w", bin, err)
+		}
+	} else if err := os.Rename(candidate, bin); err != nil {
 		return fmt.Errorf("replace %s: %w", bin, err)
 	}
 	fmt.Printf("Installed UClip %s at %s.\n", latest, bin)

@@ -2,23 +2,234 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"html"
+	"log"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf16"
 
 	"github.com/urfave/cli/v3"
+	"golang.org/x/sys/windows"
+
+	"github.com/narasaka/universal-clipboard/internal/clipboard"
+	"github.com/narasaka/universal-clipboard/internal/config"
 )
 
-// Windows has no background service yet. Run uclip up in a terminal.
-func manageService(string) error { return errNoService }
+const taskName = "UClip"
 
-func setupFlags() []cli.Flag           { return nil }
-func addPlatformCommands(*cli.Command) {}
+var errAddrInUse error = windows.WSAEADDRINUSE
+
+// Task Scheduler ends only the hidden console, not UClip inside it. The
+// service exits when uclip stop signals this event, so phone bridges shut
+// down cleanly. The event also shows whether the service is running.
+var stopEvent = windows.StringToUTF16Ptr(`Local\dev.narasaka.uclip.stop`)
+
+func logPath() string {
+	dir, _ := os.UserCacheDir()
+	return filepath.Join(dir, "uclip", "uclip.log")
+}
+
+// The task runs at login with the user's desktop clipboard. Windows
+// Terminal would open a window for a console program, so a headless
+// console hosts it instead. Laptops keep syncing on battery.
+func taskXML(bin, sid string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>UClip desktop clipboard sync</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><UserId>%[2]s</UserId></LogonTrigger></Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>%[2]s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>conhost.exe</Command><Arguments>%[1]s</Arguments></Exec>
+  </Actions>
+</Task>
+`, html.EscapeString(taskArgs(bin)), html.EscapeString(sid))
+}
+
+func taskArgs(bin string) string {
+	return "--headless " + syscall.EscapeArg(bin) + " up --service"
+}
+
+func schtasks(args ...string) ([]byte, error) {
+	out, err := exec.Command("schtasks", args...).CombinedOutput()
+	if err != nil {
+		return out, fmt.Errorf("schtasks %s: %s", args[0], strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+
+func taskExists() bool {
+	_, err := schtasks("/Query", "/TN", taskName)
+	return err == nil
+}
+
+func serviceRunning() bool {
+	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, stopEvent)
+	if err != nil {
+		return false
+	}
+	windows.CloseHandle(h)
+	return true
+}
+
+func stopService() error {
+	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, stopEvent)
+	if err != nil {
+		return nil
+	}
+	err = windows.SetEvent(h)
+	windows.CloseHandle(h)
+	if err != nil {
+		return fmt.Errorf("signal UClip to stop: %w", err)
+	}
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if !serviceRunning() {
+			return nil
+		}
+	}
+	return fmt.Errorf("UClip is still stopping. Check %s", logPath())
+}
+
+func manageService(action string) error {
+	if !taskExists() {
+		return errNoService
+	}
+	if action == "stop" {
+		return stopService()
+	}
+	if serviceRunning() {
+		return nil
+	}
+	_, err := schtasks("/Run", "/TN", taskName)
+	return err
+}
+
+func setupFlags() []cli.Flag { return nil }
+
+func addPlatformCommands(cmd *cli.Command) {
+	up := cmd.Command("up")
+	up.Flags = append(up.Flags, &cli.BoolFlag{Name: "service", Hidden: true})
+	up.Before = serviceMode
+}
+
+// The scheduled task has no visible console, so the service writes to a
+// log file and keeps the previous run's log beside it.
+func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
+	if !c.Bool("service") {
+		return ctx, nil
+	}
+	path := logPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return ctx, err
+	}
+	os.Rename(path, strings.TrimSuffix(path, ".log")+".old.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return ctx, err
+	}
+	os.Stdout, os.Stderr = f, f
+	log.SetOutput(f)
+	debug.SetCrashOutput(f, debug.CrashOptions{})
+
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		return ctx, fmt.Errorf("create stop event: %w", err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		windows.WaitForSingleObject(h, windows.INFINITE)
+		cancel()
+	}()
+	return ctx, nil
+}
 
 func setPhoneSync(string, bool, bool) error {
 	return errors.New("--iphone and --android control phone sync, which runs only on Linux")
 }
 
-func runSetup(context.Context, *cli.Command) error {
-	return errors.New("background sync is not available on Windows yet. Run uclip up to sync in the foreground")
+func runSetup(ctx context.Context, c *cli.Command) error {
+	if c.NArg() != 0 {
+		return fmt.Errorf("usage: uclip setup")
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	backend, err := openClipboard(clipboard.Options{})
+	if err != nil {
+		return err
+	}
+	backend.Close()
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		return err
+	}
+	// The service cannot listen while a foreground daemon holds the port.
+	if !serviceRunning() && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", cfg.Port)).DeviceID != "" {
+		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
+	}
+	account, err := user.Current()
+	if err != nil {
+		return err
+	}
+	// schtasks reads task XML only as UTF-16.
+	units := utf16.Encode([]rune("\ufeff" + taskXML(bin, account.Uid)))
+	data := make([]byte, 2*len(units))
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(data[2*i:], u)
+	}
+	dir, err := os.MkdirTemp("", "uclip-task-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "task.xml")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	if _, err := schtasks("/Create", "/TN", taskName, "/XML", path, "/F"); err != nil {
+		return err
+	}
+	// Restart a running service so it uses this executable.
+	if err := stopService(); err != nil {
+		return err
+	}
+	if _, err := schtasks("/Run", "/TN", taskName); err != nil {
+		return err
+	}
+	setupComplete("Desktop sync starts automatically at login.",
+		"Status  uclip status", `Logs    Get-Content -Wait "`+logPath()+`"`)
+	return nil
 }
 
-func restartUpgradedServices(string) error { return nil }
+// Leave other installations and a stopped service alone.
+func restartUpgradedServices(bin string) error {
+	if !serviceRunning() {
+		return nil
+	}
+	task, err := schtasks("/Query", "/TN", taskName, "/XML")
+	if err != nil || !strings.Contains(html.UnescapeString(string(task)), taskArgs(bin)) {
+		return nil
+	}
+	if err := stopService(); err != nil {
+		return err
+	}
+	_, err = schtasks("/Run", "/TN", taskName)
+	return err
+}
