@@ -128,19 +128,26 @@ func Pair(ctx context.Context, id string, wifi bool) (string, error) {
 	phone, err := ios.ConnectLockdownWithSession(d)
 	if err != nil {
 		timeout := time.After(2 * time.Minute)
+		locked := false
 		for {
 			err = ios.Pair(d)
 			if err == nil {
 				break
 			}
-			if !strings.Contains(err.Error(), "PairingDialog") {
-				return "", errors.New("pairing failed. Unlock the iPhone and accept the Trust prompt")
+			// A locked iPhone refuses to show Trust until it is unlocked.
+			if strings.Contains(err.Error(), "PasswordProtected") {
+				if !locked {
+					fmt.Fprintln(os.Stderr, "Unlock the iPhone to continue.")
+					locked = true
+				}
+			} else if !strings.Contains(err.Error(), "PairingDialog") {
+				return "", fmt.Errorf("pairing failed (%v). Unlock the iPhone and accept the Trust prompt", err)
 			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
 			case <-timeout:
-				return "", errors.New("timed out waiting for Trust on the iPhone")
+				return "", errors.New("timed out waiting for the iPhone to be unlocked and trusted")
 			case <-time.After(time.Second):
 			}
 		}
