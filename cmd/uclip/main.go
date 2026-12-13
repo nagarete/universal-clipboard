@@ -43,7 +43,7 @@ func printVersion(c *cli.Command) {
 func command() *cli.Command {
 	cmd := &cli.Command{
 		Name:    "uclip",
-		Usage:   "Sync your clipboard across Linux, macOS, iPhone and Android",
+		Usage:   "Sync your clipboard across Linux, macOS, Windows, iPhone and Android",
 		Version: usync.Version,
 		Commands: []*cli.Command{
 			{Name: "setup", Usage: "Start sync now and at login", Flags: setupFlags(), Action: runSetup},
@@ -178,7 +178,7 @@ func runDaemon(ctx context.Context, c *cli.Command) error {
 	}
 	if err := mesh.Start(ctx, c.String("listen")); err != nil {
 		var op *net.OpError
-		if errors.Is(err, syscall.EADDRINUSE) && errors.As(err, &op) {
+		if errors.Is(err, errAddrInUse) && errors.As(err, &op) {
 			if addr, ok := op.Addr.(*net.TCPAddr); ok {
 				return handleOccupiedPort(ctx, addr, cfg.DeviceID, c.NumFlags() > 0)
 			}
