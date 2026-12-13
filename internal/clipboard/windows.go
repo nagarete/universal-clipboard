@@ -182,8 +182,8 @@ func (b *windowsBackend) Read(ctx context.Context) (*protocol.ClipboardItem, err
 		if private() || !available(cfUnicodeText) {
 			return nil
 		}
-		// Each UTF-16 code unit is at least one UTF-8 byte.
-		data, ok := getData(cfUnicodeText, 2*(b.opts.MaxBytes+1))
+		// Each UTF-8 byte needs at most two UTF-16 code units, as in CRLF.
+		data, ok := getData(cfUnicodeText, 4*(b.opts.MaxBytes+1))
 		if !ok || len(data) < 2 {
 			return nil
 		}
@@ -228,6 +228,8 @@ func (b *windowsBackend) Write(ctx context.Context, item *protocol.ClipboardItem
 		}
 		return setData(cfUnicodeText, data)
 	})
+	// CloseClipboard adds the formats Windows converts from this text,
+	// which changes the sequence number again.
 	if err == nil {
 		b.last = sequence()
 	}

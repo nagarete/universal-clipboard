@@ -103,10 +103,14 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 		return errors.New("UClip changed during upgrade. Run uclip version to check the installed release")
 	}
 	// Windows cannot replace a running executable, but it can rename one.
-	// This process still runs the old copy, so the next upgrade removes it.
+	// This process or a service may still run an old copy, so later
+	// upgrades remove the copies that nothing runs any more.
 	if runtime.GOOS == "windows" {
-		old := bin + ".old"
-		os.Remove(old)
+		stale, _ := filepath.Glob(bin + ".*.old")
+		for _, path := range stale {
+			os.Remove(path)
+		}
+		old := fmt.Sprintf("%s.%d.old", bin, os.Getpid())
 		if err := os.Rename(bin, old); err != nil {
 			return fmt.Errorf("replace %s: %w", bin, err)
 		}

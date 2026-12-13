@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -69,30 +70,40 @@ func instanceID(path string) string {
 }
 
 // A USB device's instance ID ends in its serial. The debugging interface
-// of a composite phone has its own ID, so read its parent's. Windows makes
-// up an ID containing & for a device without a serial.
+// of a composite phone has its own ID, so read its parent's. Interface
+// paths can be lowercase, so read IDs from the device tree.
 func usbSerial(path string) string {
-	id := instanceID(path)
+	name, err := windows.UTF16PtrFromString(instanceID(path))
+	if err != nil {
+		return ""
+	}
+	var node uint32
+	if r, _, _ := procLocateDevNode.Call(uintptr(unsafe.Pointer(&node)), uintptr(unsafe.Pointer(name)), 0); r != 0 {
+		return ""
+	}
+	id := deviceID(node)
 	if strings.Contains(strings.ToUpper(id), "&MI_") {
-		name, err := windows.UTF16PtrFromString(id)
-		if err != nil {
-			return ""
-		}
-		var node, parent uint32
-		if r, _, _ := procLocateDevNode.Call(uintptr(unsafe.Pointer(&node)), uintptr(unsafe.Pointer(name)), 0); r != 0 {
-			return ""
-		}
+		var parent uint32
 		if r, _, _ := procGetParent.Call(uintptr(unsafe.Pointer(&parent)), uintptr(node), 0); r != 0 {
 			return ""
 		}
-		buf := make([]uint16, 256)
-		if r, _, _ := procGetDeviceID.Call(uintptr(parent), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0); r != 0 {
-			return ""
-		}
-		id = windows.UTF16ToString(buf)
+		id = deviceID(parent)
 	}
+	return serialFromID(id)
+}
+
+func deviceID(node uint32) string {
+	buf := make([]uint16, 256)
+	if r, _, _ := procGetDeviceID.Call(uintptr(node), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0); r != 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf)
+}
+
+// Windows makes up an ID containing & for a device without a serial.
+func serialFromID(id string) string {
 	serial := id[strings.LastIndex(id, `\`)+1:]
-	if strings.Contains(serial, "&") {
+	if serial == "" || strings.Contains(serial, "&") {
 		return ""
 	}
 	return serial
@@ -212,9 +223,13 @@ func (c *usbConn) pipe(endpoint uint32, data []byte, timeout uint32) (int, error
 func (c *usbConn) Close() error {
 	c.once.Do(func() {
 		close(c.done)
-		procAbortPipe.Call(c.handle, uintptr(c.in))
-		procAbortPipe.Call(c.handle, uintptr(c.out))
-		c.mu.Lock()
+		// A transfer can start between an abort and the lock, so keep
+		// aborting until every transfer has returned.
+		for !c.mu.TryLock() {
+			procAbortPipe.Call(c.handle, uintptr(c.in))
+			procAbortPipe.Call(c.handle, uintptr(c.out))
+			time.Sleep(10 * time.Millisecond)
+		}
 		procFree.Call(c.handle)
 		windows.CloseHandle(c.file)
 		c.mu.Unlock()

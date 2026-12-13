@@ -40,7 +40,8 @@ func logPath() string {
 
 // The task runs at login with the user's desktop clipboard. Windows
 // Terminal would open a window for a console program, so a headless
-// console hosts it instead. Laptops keep syncing on battery.
+// console hosts it instead. Laptops keep syncing on battery. A restart
+// queues behind the console of the service that just stopped.
 func taskXML(bin, sid string) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -50,7 +51,7 @@ func taskXML(bin, sid string) string {
     <Principal id="Author"><UserId>%[2]s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -270,7 +271,8 @@ func restartUpgradedServices(bin string) error {
 		return nil
 	}
 	task, err := schtasks("/Query", "/TN", taskName, "/XML")
-	if err != nil || !strings.Contains(html.UnescapeString(string(task)), taskArgs(bin)) {
+	// Paths are case-insensitive, and schtasks prints in the console code page.
+	if err != nil || !strings.Contains(strings.ToLower(html.UnescapeString(string(task))), strings.ToLower(taskArgs(bin))) {
 		return nil
 	}
 	if err := stopService(); err != nil {

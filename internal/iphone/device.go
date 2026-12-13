@@ -93,7 +93,7 @@ func waitUSB(ctx context.Context, id string) (ios.DeviceEntry, error) {
 		// Apple's usbmuxd runs as a Windows service even without a phone.
 		var dial *net.OpError
 		if runtime.GOOS == "windows" && errors.As(err, &dial) && dial.Op == "dial" {
-			return ios.DeviceEntry{}, errors.New("install the Apple Devices app from the Microsoft Store, then rerun setup")
+			return ios.DeviceEntry{}, errors.New("Apple's USB service is not running. Install the Apple Devices app from the Microsoft Store, or restart Apple Mobile Device Service, then rerun setup")
 		}
 		d, err := usbPhone(list.DeviceList, "")
 		if err != nil {
