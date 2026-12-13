@@ -107,9 +107,37 @@ func stopService() error {
 	return fmt.Errorf("UClip is still stopping. Check %s", logPath())
 }
 
-func manageService(action string) error {
+func checkService() error {
 	if !taskExists() {
 		return errNoService
+	}
+	return nil
+}
+
+// The service cannot listen while a foreground daemon holds the port.
+func checkForeground(ctx context.Context, port int) error {
+	if !serviceRunning() && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", port)).DeviceID != "" {
+		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
+	}
+	return nil
+}
+
+// Restart the service to apply settings, but start it only when asked.
+func restartService(start bool) error {
+	running := serviceRunning()
+	if err := stopService(); err != nil {
+		return err
+	}
+	if !running && !start {
+		return nil
+	}
+	_, err := schtasks("/Run", "/TN", taskName)
+	return err
+}
+
+func manageService(action string) error {
+	if err := checkService(); err != nil {
+		return err
 	}
 	if action == "stop" {
 		return stopService()
@@ -121,12 +149,13 @@ func manageService(action string) error {
 	return err
 }
 
-func setupFlags() []cli.Flag { return nil }
+func setupFlags() []cli.Flag { return phoneSetupFlags() }
 
 func addPlatformCommands(cmd *cli.Command) {
 	up := cmd.Command("up")
 	up.Flags = append(up.Flags, &cli.BoolFlag{Name: "service", Hidden: true})
 	up.Before = serviceMode
+	addPhoneCommands(cmd)
 }
 
 // The scheduled task has no visible console, so the service writes to a
@@ -160,13 +189,12 @@ func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	return ctx, nil
 }
 
-func setPhoneSync(string, bool, bool) error {
-	return errors.New("--iphone and --android control phone sync, which runs only on Linux")
-}
-
 func runSetup(ctx context.Context, c *cli.Command) error {
-	if c.NArg() != 0 {
-		return fmt.Errorf("usage: uclip setup")
+	useIPhone, useAndroid := c.Bool("iphone"), c.Bool("android")
+	wifi, reuse := c.Bool("wifi"), c.Bool("reuse")
+	hasPhone := useIPhone || useAndroid
+	if c.NArg() != 0 || (useIPhone && useAndroid) || (!hasPhone && (wifi || reuse)) {
+		return fmt.Errorf("usage: uclip setup [--iphone | --android] [--wifi] [--reuse]")
 	}
 	bin, err := os.Executable()
 	if err != nil {
@@ -181,9 +209,23 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	// The service cannot listen while a foreground daemon holds the port.
-	if !serviceRunning() && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", cfg.Port)).DeviceID != "" {
-		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
+	if useIPhone && reuse {
+		if _, err := savedPhone(); err != nil {
+			return err
+		}
+	}
+	if err := checkForeground(ctx, cfg.Port); err != nil {
+		return err
+	}
+	if useIPhone {
+		if err := setupIPhone(ctx, wifi, reuse); err != nil {
+			return err
+		}
+	}
+	if useAndroid {
+		if err := setupAndroid(ctx, wifi, reuse); err != nil {
+			return err
+		}
 	}
 	account, err := user.Current()
 	if err != nil {
@@ -214,9 +256,13 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	if _, err := schtasks("/Run", "/TN", taskName); err != nil {
 		return err
 	}
-	setupComplete("Desktop sync starts automatically at login.",
-		"Status  uclip status", `Logs    Get-Content -Wait "`+logPath()+`"`)
-	return nil
+	warnSharedPairing()
+	logs := `Logs    Get-Content -Wait "` + logPath() + `"`
+	if !hasPhone {
+		setupComplete("Desktop sync starts automatically at login.", "Status  uclip status", logs)
+		return nil
+	}
+	return phoneSetupComplete(cfg, useIPhone, useAndroid, wifi, reuse, logs)
 }
 
 // Leave other installations and a stopped service alone.
