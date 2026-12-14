@@ -124,6 +124,11 @@ func TestWindowsWatchSkipsOwnWrites(t *testing.T) {
 	if err := b.Write(ctx, &protocol.ClipboardItem{Kind: protocol.KindText, Data: []byte("from a peer")}); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case ev := <-events:
+		t.Fatalf("own write came back as %+v", ev.Item)
+	case <-time.After(10 * b.opts.PollInterval):
+	}
 	copyAs(t, "copied on Windows", nil)
 	select {
 	case ev := <-events:
@@ -132,5 +137,21 @@ func TestWindowsWatchSkipsOwnWrites(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no clipboard event")
+	}
+}
+
+// Another application can allocate more than its text needs.
+func TestWindowsReadsPaddedText(t *testing.T) {
+	b := keepClipboard(t)
+	err := withClipboard(context.Background(), func() error {
+		procEmptyClipboard.Call()
+		return setData(cfUnicodeText, append(utf16Bytes("padded"), make([]byte, 64)...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := b.Read(context.Background())
+	if err != nil || item == nil || string(item.Data) != "padded" {
+		t.Fatalf("read %v %v", item, err)
 	}
 }

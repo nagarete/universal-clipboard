@@ -272,10 +272,12 @@ func (b *windowsBackend) next(ctx context.Context) *protocol.ClipboardItem {
 	}
 	// A busy clipboard leaves the sequence unseen, so the next tick retries.
 	item, err := b.read(ctx)
-	if err != nil || item == nil {
+	if err != nil {
 		return nil
 	}
-	own := string(item.Data) == b.written
+	// Any change after a write consumes its marker, even text that read
+	// skips, so a later copy of the same text still syncs.
+	own := item != nil && string(item.Data) == b.written
 	b.written = ""
 	if own {
 		return nil
