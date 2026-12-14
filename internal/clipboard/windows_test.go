@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/narasaka/universal-clipboard/internal/protocol"
 )
 
@@ -70,7 +72,12 @@ func TestWindowsTextUsesCRLF(t *testing.T) {
 		raw, _ = getData(cfUnicodeText, 1<<20)
 		return nil
 	})
-	if got, crlf := string(raw), string(utf16Bytes("line one\r\nüñí 😀\r\nline three")); got != crlf {
+	// The allocation can be padded past the terminator.
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[2*i:])
+	}
+	if got := windows.UTF16ToString(units); got != "line one\r\nüñí 😀\r\nline three" {
 		t.Fatalf("clipboard has %q, want CRLF line breaks", got)
 	}
 	item, err := b.Read(ctx)
@@ -92,6 +99,7 @@ func TestWindowsSkipsPrivateText(t *testing.T) {
 		"exclude":     {map[uintptr][]byte{excludeFormat(): {0}}, false},
 		"no cloud":    {map[uintptr][]byte{cloudFormat(): {0, 0, 0, 0}}, false},
 		"cloud":       {map[uintptr][]byte{cloudFormat(): {1, 0, 0, 0}}, true},
+		"padded":      {map[uintptr][]byte{cloudFormat(): make([]byte, 128)}, false},
 		"public text": {nil, true},
 	} {
 		copyAs(t, "secret "+name, tc.formats)

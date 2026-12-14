@@ -65,8 +65,9 @@ func sequence() uint32 {
 type windowsBackend struct {
 	opts Options
 
-	mu   sync.Mutex
-	last uint32
+	mu      sync.Mutex
+	last    uint32
+	written string
 }
 
 // New creates the native Win32 clipboard backend.
@@ -116,22 +117,31 @@ func available(format uintptr) bool {
 	return ok != 0
 }
 
-// getData copies at most limit bytes of a clipboard format. The handle
-// stays owned by the clipboard.
-func getData(format uintptr, limit int) ([]byte, bool) {
+// lockData locks a clipboard format, whose memory stays owned by the
+// clipboard. The size can exceed what the copying application allocated.
+func lockData(format uintptr) (p, size uintptr, unlock func()) {
 	h, _, _ := procGetClipboardData.Call(format)
 	if h == 0 {
+		return 0, 0, nil
+	}
+	p, _, _ = procGlobalLock.Call(h)
+	if p == 0 {
+		return 0, 0, nil
+	}
+	size, _, _ = procGlobalSize.Call(h)
+	return p, size, func() { procGlobalUnlock.Call(h) }
+}
+
+// getData copies a clipboard format of at most limit bytes.
+func getData(format uintptr, limit int) ([]byte, bool) {
+	p, size, unlock := lockData(format)
+	if unlock == nil {
 		return nil, false
 	}
-	size, _, _ := procGlobalSize.Call(h)
+	defer unlock()
 	if int(size) > limit {
 		return nil, false
 	}
-	p, _, _ := procGlobalLock.Call(h)
-	if p == 0 {
-		return nil, false
-	}
-	defer procGlobalUnlock.Call(h)
 	data := make([]byte, size)
 	if size > 0 {
 		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&data[0])), p, size)
@@ -169,8 +179,16 @@ func private() bool {
 	if id == 0 || !available(id) {
 		return false
 	}
-	data, ok := getData(id, 64)
-	return ok && len(data) >= 4 && binary.LittleEndian.Uint32(data) == 0
+	p, size, unlock := lockData(id)
+	if unlock == nil {
+		return false
+	}
+	defer unlock()
+	var allowed uint32
+	if size >= 4 {
+		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&allowed)), p, 4)
+	}
+	return size >= 4 && allowed == 0
 }
 
 // Windows text uses CRLF and other devices use LF. Converting both ways
@@ -228,10 +246,11 @@ func (b *windowsBackend) Write(ctx context.Context, item *protocol.ClipboardItem
 		}
 		return setData(cfUnicodeText, data)
 	})
-	// CloseClipboard adds the formats Windows converts from this text,
-	// which changes the sequence number again.
+	// Watch matches this text rather than a sequence number. Another
+	// application can copy right after CloseClipboard, and that copy must
+	// still sync.
 	if err == nil {
-		b.last = sequence()
+		b.written = strings.ReplaceAll(text, "\r\n", "\n")
 	}
 	return err
 }
@@ -258,6 +277,13 @@ func (b *windowsBackend) Watch(ctx context.Context) (<-chan ChangeEvent, error) 
 			// A busy clipboard leaves the sequence unseen, so the next tick retries.
 			item, err := b.Read(ctx)
 			if err != nil || item == nil {
+				continue
+			}
+			b.mu.Lock()
+			own := string(item.Data) == b.written
+			b.written = ""
+			b.mu.Unlock()
+			if own {
 				continue
 			}
 			select {
