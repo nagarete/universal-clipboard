@@ -98,6 +98,9 @@ func withClipboard(ctx context.Context, fn func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("open clipboard: %w", err)
+		}
 		ok, _, err := procOpenClipboard.Call(0)
 		if ok != 0 {
 			break
@@ -194,6 +197,12 @@ func private() bool {
 // Windows text uses CRLF and other devices use LF. Converting both ways
 // keeps the hash of a synced item stable, so its echo is suppressed.
 func (b *windowsBackend) Read(ctx context.Context) (*protocol.ClipboardItem, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.read(ctx)
+}
+
+func (b *windowsBackend) read(ctx context.Context) (*protocol.ClipboardItem, error) {
 	seq := sequence()
 	var text string
 	err := withClipboard(ctx, func() error {
@@ -215,9 +224,7 @@ func (b *windowsBackend) Read(ctx context.Context) (*protocol.ClipboardItem, err
 	if err != nil {
 		return nil, err
 	}
-	b.mu.Lock()
 	b.last = seq
-	b.mu.Unlock()
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	if text == "" || len(text) > b.opts.MaxBytes {
 		return nil, nil
@@ -255,6 +262,27 @@ func (b *windowsBackend) Write(ctx context.Context, item *protocol.ClipboardItem
 	return err
 }
 
+// next reads a changed clipboard that UClip did not write. Holding mu keeps
+// a Write from landing between the read and the own-write check.
+func (b *windowsBackend) next(ctx context.Context) *protocol.ClipboardItem {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if sequence() == b.last {
+		return nil
+	}
+	// A busy clipboard leaves the sequence unseen, so the next tick retries.
+	item, err := b.read(ctx)
+	if err != nil || item == nil {
+		return nil
+	}
+	own := string(item.Data) == b.written
+	b.written = ""
+	if own {
+		return nil
+	}
+	return item
+}
+
 // GetClipboardSequenceNumber changes on every copy, like macOS changeCount.
 func (b *windowsBackend) Watch(ctx context.Context) (<-chan ChangeEvent, error) {
 	ch := make(chan ChangeEvent, 1)
@@ -268,22 +296,8 @@ func (b *windowsBackend) Watch(ctx context.Context) (<-chan ChangeEvent, error) 
 				return
 			case <-ticker.C:
 			}
-			b.mu.Lock()
-			changed := sequence() != b.last
-			b.mu.Unlock()
-			if !changed {
-				continue
-			}
-			// A busy clipboard leaves the sequence unseen, so the next tick retries.
-			item, err := b.Read(ctx)
-			if err != nil || item == nil {
-				continue
-			}
-			b.mu.Lock()
-			own := string(item.Data) == b.written
-			b.written = ""
-			b.mu.Unlock()
-			if own {
+			item := b.next(ctx)
+			if item == nil {
 				continue
 			}
 			select {
