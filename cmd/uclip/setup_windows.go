@@ -252,6 +252,9 @@ func queryTask() (string, error) {
 	cmd := exec.Command("schtasks", "/Query", "/TN", taskName(), "/XML")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 	out, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return "", errors.New(strings.TrimSpace(string(exit.Stderr)))
+	}
 	if err != nil || len(out) == 0 {
 		return "", err
 	}

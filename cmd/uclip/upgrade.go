@@ -107,11 +107,12 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	// upgrades remove the copies that nothing runs any more.
 	if runtime.GOOS == "windows" {
 		// Glob would read brackets in the install path as a pattern.
+		// Windows names are case-insensitive.
 		dir, name := filepath.Split(bin)
 		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
 			n := e.Name()
-			if len(n) > len(name)+len(".old") && strings.HasPrefix(n, name+".") && strings.HasSuffix(n, ".old") {
+			if len(n) > len(name)+len(".old") && strings.EqualFold(n[:len(name)+1], name+".") && strings.EqualFold(n[len(n)-len(".old"):], ".old") {
 				os.Remove(filepath.Join(dir, n))
 			}
 		}
