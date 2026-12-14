@@ -106,9 +106,14 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	// This process or a service may still run an old copy, so later
 	// upgrades remove the copies that nothing runs any more.
 	if runtime.GOOS == "windows" {
-		stale, _ := filepath.Glob(bin + ".*.old")
-		for _, path := range stale {
-			os.Remove(path)
+		// Glob would read brackets in the install path as a pattern.
+		dir, name := filepath.Split(bin)
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			n := e.Name()
+			if len(n) > len(name)+len(".old") && strings.HasPrefix(n, name+".") && strings.HasSuffix(n, ".old") {
+				os.Remove(filepath.Join(dir, n))
+			}
 		}
 		old := fmt.Sprintf("%s.%d.old", bin, os.Getpid())
 		if err := os.Rename(bin, old); err != nil {

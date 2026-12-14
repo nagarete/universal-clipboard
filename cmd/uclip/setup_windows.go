@@ -231,8 +231,11 @@ func restartUpgradedServices(bin string) error {
 		return nil
 	}
 	task, err := queryTask()
+	if err != nil {
+		return fmt.Errorf("read the UClip task: %w", err)
+	}
 	// Paths are case-insensitive.
-	if err != nil || !strings.Contains(strings.ToLower(html.UnescapeString(task)), strings.ToLower(taskArgs(bin))) {
+	if !strings.Contains(strings.ToLower(html.UnescapeString(task)), strings.ToLower(taskArgs(bin))) {
 		return nil
 	}
 	if err := stopService(); err != nil {
