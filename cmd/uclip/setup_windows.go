@@ -24,7 +24,13 @@ import (
 	"github.com/narasaka/universal-clipboard/internal/config"
 )
 
-const taskName = "UClip"
+// Task names are machine-wide, so each user gets their own task.
+func taskName() string {
+	if account, err := user.Current(); err == nil {
+		return "UClip-" + account.Uid
+	}
+	return "UClip"
+}
 
 var errAddrInUse error = windows.WSAEADDRINUSE
 
@@ -76,7 +82,7 @@ func schtasks(args ...string) ([]byte, error) {
 }
 
 func taskExists() bool {
-	_, err := schtasks("/Query", "/TN", taskName)
+	_, err := schtasks("/Query", "/TN", taskName())
 	return err == nil
 }
 
@@ -117,7 +123,7 @@ func manageService(action string) error {
 	if serviceRunning() {
 		return nil
 	}
-	_, err := schtasks("/Run", "/TN", taskName)
+	_, err := schtasks("/Run", "/TN", taskName())
 	return err
 }
 
@@ -204,14 +210,14 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		return err
 	}
-	if _, err := schtasks("/Create", "/TN", taskName, "/XML", path, "/F"); err != nil {
+	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", path, "/F"); err != nil {
 		return err
 	}
 	// Restart a running service so it uses this executable.
 	if err := stopService(); err != nil {
 		return err
 	}
-	if _, err := schtasks("/Run", "/TN", taskName); err != nil {
+	if _, err := schtasks("/Run", "/TN", taskName()); err != nil {
 		return err
 	}
 	setupComplete("Desktop sync starts automatically at login.",
@@ -224,14 +230,35 @@ func restartUpgradedServices(bin string) error {
 	if !serviceRunning() {
 		return nil
 	}
-	task, err := schtasks("/Query", "/TN", taskName, "/XML")
-	// Paths are case-insensitive, and schtasks prints in the console code page.
-	if err != nil || !strings.Contains(strings.ToLower(html.UnescapeString(string(task))), strings.ToLower(taskArgs(bin))) {
+	task, err := queryTask()
+	// Paths are case-insensitive.
+	if err != nil || !strings.Contains(strings.ToLower(html.UnescapeString(task)), strings.ToLower(taskArgs(bin))) {
 		return nil
 	}
 	if err := stopService(); err != nil {
 		return err
 	}
-	_, err = schtasks("/Run", "/TN", taskName)
+	_, err = schtasks("/Run", "/TN", taskName())
 	return err
+}
+
+// schtasks prints in the console code page, which can differ from UTF-8.
+// Without a console it uses the ANSI code page, so the output decodes the
+// same way however uclip was started.
+func queryTask() (string, error) {
+	cmd := exec.Command("schtasks", "/Query", "/TN", taskName(), "/XML")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return "", err
+	}
+	n, err := windows.MultiByteToWideChar(windows.GetACP(), 0, &out[0], int32(len(out)), nil, 0)
+	if err != nil {
+		return "", err
+	}
+	units := make([]uint16, n)
+	if _, err := windows.MultiByteToWideChar(windows.GetACP(), 0, &out[0], int32(len(out)), &units[0], n); err != nil {
+		return "", err
+	}
+	return string(utf16.Decode(units)), nil
 }
