@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/danielpaulus/go-ios/ios"
@@ -91,8 +92,8 @@ func waitUSB(ctx context.Context, id string) (ios.DeviceEntry, error) {
 			return ios.DeviceEntry{}, ctx.Err()
 		}
 		// Apple's usbmuxd runs as a Windows service even without a phone.
-		var dial *net.OpError
-		if runtime.GOOS == "windows" && errors.As(err, &dial) && dial.Op == "dial" {
+		// 10061 is WSAECONNREFUSED, which syscall names only on Windows.
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)) {
 			return ios.DeviceEntry{}, errors.New("Apple's USB service is not running. Install the Apple Devices app from the Microsoft Store, or restart Apple Mobile Device Service, then rerun setup")
 		}
 		d, err := usbPhone(list.DeviceList, "")
