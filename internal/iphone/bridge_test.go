@@ -106,6 +106,50 @@ func TestLiveOnlyTextSync(t *testing.T) {
 	}
 }
 
+func TestSyncTextListedAfterRichFormats(t *testing.T) {
+	const message = "copied from Messages"
+	const rich = "com.apple.uikit.attributedstring"
+	pushed := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			data, _ := io.ReadAll(r.Body)
+			pushed <- string(data)
+			return
+		}
+		fmt.Fprint(w, ": connected\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	events := make(chan struct{}, 1)
+	events <- struct{}{}
+	close(events)
+	count := int64(0)
+	request := func(req dict) (snapshot, error) {
+		if count < 2 {
+			count++
+		}
+		data := dict{rich: dict{}, textTypes[0]: dict{}}
+		policy := req["dataPolicy"].(dict)
+		if _, ok := policy["promiseSecondary"]; ok {
+			data[rich] = dict{"data": []byte("rich")}
+		}
+		if _, ok := policy["allResolved"]; ok {
+			data[rich] = dict{"data": []byte("rich")}
+			data[textTypes[0]] = dict{"data": []byte(message)}
+		}
+		return snapshot{revision{"board", count}, []any{dict{"types": []any{rich, textTypes[0]}, "data": data}}}, nil
+	}
+	err := syncText(t.Context(), request, events, server.URL, 100)
+	if err == nil || err.Error() != "iPhone notifications stopped" {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(pushed) != 1 || <-pushed != message {
+		t.Error("expected the plain text of the rich copy")
+	}
+}
+
 func TestRejectReplayAndClosedStream(t *testing.T) {
 	for _, first := range []string{`data: {"text":"old"}`, ": connected"} {
 		t.Run(first, func(t *testing.T) {

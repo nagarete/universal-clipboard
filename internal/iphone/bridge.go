@@ -179,6 +179,12 @@ func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, 
 		if err != nil {
 			return errors.New("could not read the iPhone pasteboard")
 		}
+		if data.offersText() && data.text() == "" {
+			data, err = request(pull("allResolved"))
+			if err != nil {
+				return errors.New("could not read the iPhone pasteboard text")
+			}
+		}
 		seen = data.revision
 		if text := data.text(); text != "" && len(text) <= limit {
 			if client.Push(ctx, text) != nil {
