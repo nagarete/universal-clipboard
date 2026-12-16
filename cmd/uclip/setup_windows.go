@@ -338,14 +338,11 @@ func restartService(start bool) error {
 	if err != nil {
 		return err
 	}
-	running, err := serviceRunning()
+	stopped, err := stopService()
 	if err != nil {
 		return err
 	}
-	if _, err := stopService(); err != nil {
-		return err
-	}
-	if !running && !start {
+	if !stopped && !start {
 		return nil
 	}
 	return startService(context.Background(), cfg)
