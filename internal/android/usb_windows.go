@@ -2,10 +2,12 @@ package android
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -28,17 +30,26 @@ var (
 	procWritePipe              = winusb.NewProc("WinUsb_WritePipe")
 	procAbortPipe              = winusb.NewProc("WinUsb_AbortPipe")
 
-	procLocateDevNode = cfgmgr32.NewProc("CM_Locate_DevNodeW")
-	procGetParent     = cfgmgr32.NewProc("CM_Get_Parent")
-	procGetDeviceID   = cfgmgr32.NewProc("CM_Get_Device_IDW")
+	procGetInterfaceProperty = cfgmgr32.NewProc("CM_Get_Device_Interface_PropertyW")
+	procLocateDevNode        = cfgmgr32.NewProc("CM_Locate_DevNodeW")
+	procGetParent            = cfgmgr32.NewProc("CM_Get_Parent")
+	procGetDeviceID          = cfgmgr32.NewProc("CM_Get_Device_IDW")
+	procGetRegistryProperty  = cfgmgr32.NewProc("CM_Get_DevNode_Registry_PropertyW")
 )
 
-// Recent Android versions ask Windows for WinUSB on the debugging interface
-// through Microsoft OS descriptors. Google's USB driver and most OEM
-// drivers also use WinUSB. All of them register this interface class.
 var adbInterfaceClass = windows.GUID{Data1: 0xf72fe0d4, Data2: 0xcbcb, Data3: 0x407d, Data4: [8]byte{0x88, 0x14, 0x9e, 0xd6, 0x73, 0xd0, 0xdd, 0x6b}}
 
-// Endpoints are read when the interface opens, without claiming it here.
+var devpkeyInstanceID = windows.DEVPROPKEY{
+	FmtID: windows.DEVPROPGUID{Data1: 0x78c34fc8, Data2: 0x104a, Data3: 0x4aca, Data4: [8]byte{0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}},
+	PID:   256,
+}
+
+const (
+	cmDRPCompatibleIDs = 0x03
+	cmDRPCapabilities  = 0x10
+	cmDevCapUniqueID   = 0x10
+)
+
 type usbInterface struct {
 	path       string
 	in, out    uint32
@@ -52,61 +63,92 @@ func usbDevices(string) []device {
 	}
 	var list []device
 	for _, path := range paths {
-		if path != "" {
-			list = append(list, device{transport: usbSerial(path), state: "device", usb: &usbInterface{path: path}})
+		iface, parent, err := interfaceNodes(path)
+		if err != nil {
+			continue
+		}
+		if serial, ok := adbSerial(iface, parent); ok {
+			list = append(list, device{transport: serial, state: "device", usb: &usbInterface{path: path}})
 		}
 	}
 	return list
 }
 
-// instanceID turns \\?\USB#VID_18D1&PID_4EE7&MI_01#7&1&0&0001#{guid} into
-// the device instance ID USB\VID_18D1&PID_4EE7&MI_01\7&1&0&0001.
-func instanceID(path string) string {
-	id := strings.TrimPrefix(path, `\\?\`)
-	if i := strings.LastIndex(id, "#{"); i >= 0 {
-		id = id[:i]
-	}
-	return strings.ReplaceAll(id, "#", `\`)
-}
-
-// A USB device's instance ID ends in its serial. The debugging interface
-// of a composite phone has its own ID, so read its parent's. Interface
-// paths can be lowercase, so read IDs from the device tree.
-func usbSerial(path string) string {
-	name, err := windows.UTF16PtrFromString(instanceID(path))
+func interfaceNodes(path string) (iface, parent pnpNode, err error) {
+	id, err := interfaceInstanceID(path)
 	if err != nil {
-		return ""
+		return pnpNode{}, pnpNode{}, err
 	}
-	var node uint32
-	if r, _, _ := procLocateDevNode.Call(uintptr(unsafe.Pointer(&node)), uintptr(unsafe.Pointer(name)), 0); r != 0 {
-		return ""
+	name, err := windows.UTF16PtrFromString(id)
+	if err != nil {
+		return pnpNode{}, pnpNode{}, err
 	}
-	id := deviceID(node)
-	if strings.Contains(strings.ToUpper(id), "&MI_") {
-		var parent uint32
-		if r, _, _ := procGetParent.Call(uintptr(unsafe.Pointer(&parent)), uintptr(node), 0); r != 0 {
-			return ""
-		}
-		id = deviceID(parent)
+	var node windows.DEVINST
+	if err := cmCall(procLocateDevNode, uintptr(unsafe.Pointer(&node)), uintptr(unsafe.Pointer(name)), 0); err != nil {
+		return pnpNode{}, pnpNode{}, err
 	}
-	return serialFromID(id)
+	iface = describeNode(node)
+	var up windows.DEVINST
+	if cmCall(procGetParent, uintptr(unsafe.Pointer(&up)), uintptr(node), 0) == nil {
+		parent = describeNode(up)
+	}
+	return iface, parent, nil
 }
 
-func deviceID(node uint32) string {
-	buf := make([]uint16, 256)
-	if r, _, _ := procGetDeviceID.Call(uintptr(node), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0); r != 0 {
-		return ""
+func interfaceInstanceID(path string) (string, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
 	}
-	return windows.UTF16ToString(buf)
+	buf := make([]uint16, windows.MAX_DEVICE_ID_LEN+1)
+	size := uint32(len(buf) * 2)
+	var kind windows.DEVPROPTYPE
+	if err := cmCall(procGetInterfaceProperty, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&devpkeyInstanceID)),
+		uintptr(unsafe.Pointer(&kind)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0); err != nil {
+		return "", err
+	}
+	if kind != windows.DEVPROP_TYPE_STRING {
+		return "", errors.New("device interface has no instance ID")
+	}
+	return windows.UTF16ToString(buf), nil
 }
 
-// Windows makes up an ID containing & for a device without a serial.
-func serialFromID(id string) string {
-	serial := id[strings.LastIndex(id, `\`)+1:]
-	if serial == "" || strings.Contains(serial, "&") {
-		return ""
+func describeNode(node windows.DEVINST) pnpNode {
+	var n pnpNode
+	id := make([]uint16, windows.MAX_DEVICE_ID_LEN+1)
+	if cmCall(procGetDeviceID, uintptr(node), uintptr(unsafe.Pointer(&id[0])), uintptr(len(id)), 0) == nil {
+		n.instanceID = windows.UTF16ToString(id)
 	}
-	return serial
+	if ids, err := registryProperty(node, cmDRPCompatibleIDs); err == nil {
+		n.compatibleIDs = strings.FieldsFunc(string(utf16.Decode(ids)), func(r rune) bool { return r == 0 })
+	}
+	if caps, err := registryProperty(node, cmDRPCapabilities); err == nil && len(caps) >= 2 {
+		n.uniqueID = (uint32(caps[0])|uint32(caps[1])<<16)&cmDevCapUniqueID != 0
+	}
+	return n
+}
+
+func registryProperty(node windows.DEVINST, property uint32) ([]uint16, error) {
+	var size uint32
+	err := cmCall(procGetRegistryProperty, uintptr(node), uintptr(property), 0, 0, uintptr(unsafe.Pointer(&size)), 0)
+	if !errors.Is(err, windows.CR_BUFFER_SMALL) {
+		return nil, fmt.Errorf("device property %d: %w", property, err)
+	}
+	buf := make([]uint16, size/2+1)
+	if err := cmCall(procGetRegistryProperty, uintptr(node), uintptr(property), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0); err != nil {
+		return nil, err
+	}
+	return buf[:size/2], nil
+}
+
+func cmCall(proc *windows.LazyProc, args ...uintptr) error {
+	if err := proc.Find(); err != nil {
+		return err
+	}
+	if r, _, _ := proc.Call(args...); windows.CONFIGRET(r) != windows.CR_SUCCESS {
+		return windows.CONFIGRET(r)
+	}
+	return nil
 }
 
 type usbConn struct {
@@ -116,12 +158,9 @@ type usbConn struct {
 	bulk   func(uint32, []byte, uint32) (int, error)
 	done   chan struct{}
 	once   sync.Once
-	// Transfers hold a read lock so Close frees WinUSB only after them.
-	mu sync.RWMutex
+	mu     sync.RWMutex
 }
 
-// usbInterfaceDescriptor and pipeInformation match USB_INTERFACE_DESCRIPTOR
-// and WINUSB_PIPE_INFORMATION.
 type usbInterfaceDescriptor struct {
 	length, descriptorType, number, alternate, endpoints uint8
 	class, subClass, protocol, name                      uint8
@@ -140,6 +179,9 @@ const (
 )
 
 func (u *usbInterface) open() (*usbConn, error) {
+	if err := winusb.Load(); err != nil {
+		return nil, fmt.Errorf("Windows has no WinUSB support for Android USB: %w", err)
+	}
 	path, err := windows.UTF16PtrFromString(u.path)
 	if err != nil {
 		return nil, err
@@ -155,7 +197,7 @@ func (u *usbInterface) open() (*usbConn, error) {
 	var h uintptr
 	if r, _, err := procInitialize.Call(uintptr(f), uintptr(unsafe.Pointer(&h))); r == 0 {
 		windows.CloseHandle(f)
-		return nil, err
+		return nil, fmt.Errorf("open the Android USB interface with WinUSB. Install the Google USB Driver or your phone maker's driver: %w", err)
 	}
 	c := &usbConn{usbInterface: &usbInterface{path: u.path}, file: f, handle: h, done: make(chan struct{})}
 	c.bulk = c.pipe
@@ -183,8 +225,6 @@ func (u *usbInterface) open() (*usbConn, error) {
 		c.Close()
 		return nil, errors.New("Android debugging interface has no bulk endpoints")
 	}
-	// A host process exiting does not unplug the cable. Discard old
-	// responses before sending CNXN, including any pending AUTH token.
 	if err := c.drain(); err != nil {
 		c.Close()
 		return nil, err
@@ -192,8 +232,6 @@ func (u *usbInterface) open() (*usbConn, error) {
 	return c, nil
 }
 
-// pipe makes one synchronous WinUSB transfer. A zero-length write sends a
-// zero-length packet.
 func (c *usbConn) pipe(endpoint uint32, data []byte, timeout uint32) (int, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -223,8 +261,6 @@ func (c *usbConn) pipe(endpoint uint32, data []byte, timeout uint32) (int, error
 func (c *usbConn) Close() error {
 	c.once.Do(func() {
 		close(c.done)
-		// A transfer can start between an abort and the lock, so keep
-		// aborting until every transfer has returned.
 		for !c.mu.TryLock() {
 			procAbortPipe.Call(c.handle, uintptr(c.in))
 			procAbortPipe.Call(c.handle, uintptr(c.out))
