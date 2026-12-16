@@ -141,6 +141,7 @@ func registryProperty(node windows.DEVINST, property uint32) ([]uint16, error) {
 	return buf[:size/2], nil
 }
 
+//go:uintptrescapes
 func cmCall(proc *windows.LazyProc, args ...uintptr) error {
 	if err := proc.Find(); err != nil {
 		return err
