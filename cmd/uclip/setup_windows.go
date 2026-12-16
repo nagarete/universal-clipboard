@@ -696,6 +696,16 @@ func restartUpgradedServices(bin string) error {
 		return err
 	}
 	defer unlock()
+	if running, err := serviceRunning(); err != nil || !running {
+		return err
+	}
+	current, err := registeredTask()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(task, current) {
+		return nil
+	}
 	stopped, err := stopService()
 	if err != nil || !stopped {
 		return err

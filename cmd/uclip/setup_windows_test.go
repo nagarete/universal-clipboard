@@ -861,3 +861,29 @@ func TestStatusCommandUsesTheServicePort(t *testing.T) {
 		t.Fatalf("default status command: %q", got)
 	}
 }
+
+func TestUpgradeLeavesAReplacedTaskRunning(t *testing.T) {
+	useTestService(t)
+	dir := t.TempDir()
+	t.Setenv("USERPROFILE", dir)
+	bin := `C:\one\uclip.exe`
+	for name, exe := range map[string]string{"first.xml": bin, "second.xml": `C:\two\uclip.exe`} {
+		task := taskXML(exe, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(task), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeSchtasks(t, `@if exist "`+dir+`\first.xml" (type "`+dir+`\first.xml"& del "`+dir+`\first.xml"& exit /b 0)`+"\r\n"+
+		`@type "`+dir+`\second.xml"`+"\r\n")
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err := restartUpgradedServices(bin); err != nil {
+		t.Error(err)
+	}
+	if event, err := windows.WaitForSingleObject(h, 0); err != nil || event != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatalf("upgrade signaled the new installation: %d, %v", event, err)
+	}
+}
