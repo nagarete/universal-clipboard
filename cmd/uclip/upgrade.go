@@ -102,29 +102,11 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	if now, err := os.Stat(bin); err != nil || !os.SameFile(original, now) {
 		return errors.New("UClip changed during upgrade. Run uclip version to check the installed release")
 	}
-	// Windows cannot replace a running executable, but it can rename one.
-	// This process or a service may still run an old copy, so later
-	// upgrades remove the copies that nothing runs any more.
+	replace := os.Rename
 	if runtime.GOOS == "windows" {
-		// Glob would read brackets in the install path as a pattern.
-		// Windows names are case-insensitive.
-		dir, name := filepath.Split(bin)
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			n := e.Name()
-			if len(n) > len(name)+len(".old") && strings.EqualFold(n[:len(name)+1], name+".") && strings.EqualFold(n[len(n)-len(".old"):], ".old") {
-				os.Remove(filepath.Join(dir, n))
-			}
-		}
-		old := fmt.Sprintf("%s.%d.old", bin, os.Getpid())
-		if err := os.Rename(bin, old); err != nil {
-			return fmt.Errorf("replace %s: %w", bin, err)
-		}
-		if err := os.Rename(candidate, bin); err != nil {
-			os.Rename(old, bin)
-			return fmt.Errorf("replace %s: %w", bin, err)
-		}
-	} else if err := os.Rename(candidate, bin); err != nil {
+		replace = replaceRunningExecutable
+	}
+	if err := replace(candidate, bin); err != nil {
 		return fmt.Errorf("replace %s: %w", bin, err)
 	}
 	fmt.Printf("Installed UClip %s at %s.\n", latest, bin)
@@ -133,4 +115,41 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 		return fmt.Errorf("upgrade installed, but restarting UClip failed: %w", err)
 	}
 	return nil
+}
+
+const oldCopyPrefix = ".uclip-old-"
+
+func replaceRunningExecutable(candidate, bin string) error {
+	removeOldCopies(bin)
+	stage, err := os.MkdirTemp(filepath.Dir(bin), oldCopyPrefix+"*")
+	if err != nil {
+		return err
+	}
+	old := filepath.Join(stage, filepath.Base(bin))
+	if err := os.Rename(bin, old); err != nil {
+		os.Remove(stage)
+		return err
+	}
+	if err := os.Rename(candidate, bin); err != nil {
+		if os.Rename(old, bin) != nil {
+			return fmt.Errorf("%w. The previous UClip is at %s", err, old)
+		}
+		os.Remove(stage)
+		return err
+	}
+	return nil
+}
+
+func removeOldCopies(bin string) {
+	dir, name := filepath.Split(bin)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), oldCopyPrefix) {
+			continue
+		}
+		stage := filepath.Join(dir, e.Name())
+		if os.Remove(filepath.Join(stage, name)) == nil {
+			os.Remove(stage)
+		}
+	}
 }
