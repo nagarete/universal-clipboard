@@ -25,6 +25,8 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test ./...
+        env:
+          UCLIP_TEST_DISPOSABLE_CLIPBOARD: "1"
   android-helper:
     runs-on: ubuntu-latest
     steps:
