@@ -51,6 +51,8 @@ func manageService(action string) error {
 
 func setupFlags() []cli.Flag           { return nil }
 func addPlatformCommands(*cli.Command) {}
+func checkDisplayMigration()           {}
+func migrateOnServiceStart() bool      { return false }
 
 func setPhoneSync(string, bool, bool) error {
 	return errors.New("--iphone and --android control phone sync, which runs on Linux and Windows")
