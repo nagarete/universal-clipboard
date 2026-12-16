@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/urfave/cli/v3"
@@ -102,20 +103,8 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	if now, err := os.Stat(bin); err != nil || !os.SameFile(original, now) {
 		return errors.New("UClip changed during upgrade. Run uclip version to check the installed release")
 	}
-	// Windows cannot replace a running executable, but it can rename one.
-	// This process or a service may still run an old copy, so later
-	// upgrades remove the copies that nothing runs any more.
 	if runtime.GOOS == "windows" {
-		// Glob would read brackets in the install path as a pattern.
-		// Windows names are case-insensitive.
-		dir, name := filepath.Split(bin)
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			n := e.Name()
-			if len(n) > len(name)+len(".old") && strings.EqualFold(n[:len(name)+1], name+".") && strings.EqualFold(n[len(n)-len(".old"):], ".old") {
-				os.Remove(filepath.Join(dir, n))
-			}
-		}
+		removeOldCopies(bin)
 		old := fmt.Sprintf("%s.%d.old", bin, os.Getpid())
 		if err := os.Rename(bin, old); err != nil {
 			return fmt.Errorf("replace %s: %w", bin, err)
@@ -133,4 +122,25 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 		return fmt.Errorf("upgrade installed, but restarting UClip failed: %w", err)
 	}
 	return nil
+}
+
+func removeOldCopies(bin string) {
+	dir, name := filepath.Split(bin)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if isOldCopy(e.Name(), name) {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func isOldCopy(entry, bin string) bool {
+	prefix, suffix := bin+".", ".old"
+	if len(entry) <= len(prefix)+len(suffix) ||
+		!strings.EqualFold(entry[:len(prefix)], prefix) ||
+		!strings.EqualFold(entry[len(entry)-len(suffix):], suffix) {
+		return false
+	}
+	_, err := strconv.ParseUint(entry[len(prefix):len(entry)-len(suffix)], 10, 32)
+	return err == nil
 }

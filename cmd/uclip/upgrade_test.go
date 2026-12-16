@@ -71,3 +71,26 @@ func TestServiceExecutableSymlink(t *testing.T) {
 		t.Fatal("service executable mismatch", err)
 	}
 }
+
+func TestRemoveOldCopiesKeepsOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "uclip.exe")
+	stale := []string{"uclip.exe.4120.old", "UCLIP.EXE.77.OLD"}
+	kept := []string{"uclip.exe", "uclip.exe.backup.old", "uclip.exe.old", "uclip.exe..old", "uclip.exe.12.old.txt", "other.exe.12.old"}
+	for _, name := range append(stale, kept...) {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeOldCopies(bin)
+	for _, name := range stale {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s was not removed", name)
+		}
+	}
+	for _, name := range kept {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s was removed", name)
+		}
+	}
+}
