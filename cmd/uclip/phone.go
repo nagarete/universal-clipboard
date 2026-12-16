@@ -53,7 +53,7 @@ func phoneSetupComplete(cfg *config.Config, useIPhone, useAndroid, wifi, reuse b
 			message = "You can unplug your phone now. Keep both devices on the same network."
 		}
 	}
-	setupComplete(message, "Status  uclip status", logs)
+	setupComplete(message, "Status  "+statusCommand(cfg.Port), logs)
 	return nil
 }
 

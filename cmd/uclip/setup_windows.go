@@ -517,6 +517,11 @@ func addPlatformCommands(cmd *cli.Command) {
 	addPhoneCommands(cmd)
 }
 
+func openServiceLog(path string) (*os.File, error) {
+	os.Rename(path, strings.TrimSuffix(path, ".log")+".old.log")
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+}
+
 func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	if encoded := c.StringSlice("task-env"); len(encoded) > 0 {
 		if err := applyTaskEnv(encoded); err != nil {
@@ -543,8 +548,7 @@ func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return ctx, err
 	}
-	os.Rename(path, strings.TrimSuffix(path, ".log")+".old.log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := openServiceLog(path)
 	if err != nil {
 		return ctx, err
 	}
@@ -621,7 +625,7 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	warnSharedPairing()
 	logs := `Logs    Get-Content -Wait "` + logPath() + `"`
 	if !hasPhone {
-		setupComplete("Desktop sync starts automatically at login.", "Status  uclip status", logs)
+		setupComplete("Desktop sync starts automatically at login.", "Status  "+statusCommand(cfg.Port), logs)
 		return nil
 	}
 	return phoneSetupComplete(cfg, useIPhone, useAndroid, wifi, reuse, logs)
@@ -633,13 +637,20 @@ func replaceService(ctx context.Context, cfg *config.Config, task string) error 
 		return err
 	}
 	defer unlock()
+	stopped, err := stopService()
+	if err != nil {
+		return err
+	}
 	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", task, "/F"); err != nil {
+		if stopped {
+			return fmt.Errorf("UClip stopped but the login task could not be updated. Run uclip start to resume the previous setup: %w", err)
+		}
 		return err
 	}
-	if _, err := stopService(); err != nil {
-		return err
+	if err := startService(ctx, cfg); err != nil {
+		return fmt.Errorf("the login task was updated but startup failed. Run uclip setup again from the intended profile: %w", err)
 	}
-	return startService(ctx, cfg)
+	return nil
 }
 
 func utf16File(text string) []byte {
