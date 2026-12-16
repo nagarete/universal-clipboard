@@ -91,39 +91,67 @@ func taskArgs(bin string, env []string) string {
 	return args
 }
 
-func setupEnv() ([]string, error) {
-	keys := desktopEnvKeys
-	if _, err := loadAndroidPairing(); err == nil {
-		keys = taskEnvKeys
+func setupEnv(previousTask []byte, pairedAndroid bool) ([]string, error) {
+	configHome, err := filepath.Abs(filepath.Dir(filepath.Dir(config.DefaultPath())))
+	if err != nil {
+		return nil, fmt.Errorf("resolve the UClip config folder: %w", err)
 	}
+	env := append([]string{"XDG_CONFIG_HOME=" + configHome}, shellEnv([]string{"TS_SOCKET"})...)
+	if _, err := loadAndroidPairing(); err != nil {
+		return env, nil
+	}
+	adbServer := shellEnv(androidEnvKeys)
+	if len(adbServer) == 0 && !pairedAndroid {
+		adbServer = previousAdbServer(previousTask, configHome)
+	}
+	return append(env, adbServer...), nil
+}
+
+func shellEnv(keys []string) []string {
 	var env []string
 	for _, key := range keys {
-		value := os.Getenv(key)
-		if value == "" {
-			continue
+		if value := os.Getenv(key); value != "" {
+			env = append(env, key+"="+value)
 		}
-		if key == "XDG_CONFIG_HOME" {
-			absolute, err := filepath.Abs(value)
-			if err != nil {
-				return nil, fmt.Errorf("resolve XDG_CONFIG_HOME: %w", err)
-			}
-			value = absolute
+	}
+	return env
+}
+
+func previousAdbServer(task []byte, configHome string) []string {
+	env, err := decodeTaskEnv(taskEnvTokens(task))
+	sameProfile := func(entry string) bool { return strings.EqualFold(entry, "XDG_CONFIG_HOME="+configHome) }
+	if err != nil || !slices.ContainsFunc(env, sameProfile) {
+		return nil
+	}
+	return slices.DeleteFunc(env, func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return !slices.Contains(androidEnvKeys, key)
+	})
+}
+
+func decodeTaskEnv(encoded []string) ([]string, error) {
+	var env []string
+	for _, token := range encoded {
+		entry, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil {
+			return nil, fmt.Errorf("read the UClip task environment: %w", err)
 		}
-		env = append(env, key+"="+value)
+		key, _, _ := strings.Cut(string(entry), "=")
+		if !slices.Contains(taskEnvKeys, key) {
+			return nil, fmt.Errorf("the UClip task sets unsupported variable %q. Run uclip setup again", key)
+		}
+		env = append(env, string(entry))
 	}
 	return env, nil
 }
 
 func applyTaskEnv(encoded []string) error {
-	for _, token := range encoded {
-		entry, err := base64.RawURLEncoding.DecodeString(token)
-		if err != nil {
-			return fmt.Errorf("read the UClip task environment: %w", err)
-		}
-		key, value, _ := strings.Cut(string(entry), "=")
-		if !slices.Contains(taskEnvKeys, key) {
-			return fmt.Errorf("the UClip task sets unsupported variable %q. Run uclip setup again", key)
-		}
+	env, err := decodeTaskEnv(encoded)
+	if err != nil {
+		return err
+	}
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
 		if err := os.Setenv(key, value); err != nil {
 			return err
 		}
@@ -131,12 +159,16 @@ func applyTaskEnv(encoded []string) error {
 	return nil
 }
 
-func useTaskEnv(task []byte) error {
+func taskEnvTokens(task []byte) []string {
 	var encoded []string
 	for _, match := range taskEnvArg.FindAllSubmatch(task, -1) {
 		encoded = append(encoded, string(match[1]))
 	}
-	return applyTaskEnv(encoded)
+	return encoded
+}
+
+func useTaskEnv(task []byte) error {
+	return applyTaskEnv(taskEnvTokens(task))
 }
 
 func loadServiceConfig() (*config.Config, error) {
@@ -256,11 +288,26 @@ func checkService() error {
 	return useTaskEnv(task)
 }
 
-func useServiceEnv() error {
-	if err := checkService(); err != nil && !errors.Is(err, errNoService) {
-		return err
+var errRunningWithoutTask = errors.New("UClip is running without its login task, so sync is still active and phone settings were not changed. Run uclip stop, then uclip setup")
+
+func useServiceEnv() (func() error, error) {
+	serviceErr := checkService()
+	if serviceErr != nil && !errors.Is(serviceErr, errNoService) {
+		return nil, serviceErr
 	}
-	return nil
+	return func() error {
+		if serviceErr == nil {
+			return nil
+		}
+		running, err := serviceRunning()
+		if err != nil {
+			return err
+		}
+		if running {
+			return errRunningWithoutTask
+		}
+		return serviceErr
+	}, nil
 }
 
 func checkForeground(ctx context.Context, port int) error {
@@ -451,7 +498,8 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 			return err
 		}
 	}
-	env, err := setupEnv()
+	previousTask, _ := queryTask(taskName())
+	env, err := setupEnv(previousTask, useAndroid && !reuse)
 	if err != nil {
 		return err
 	}

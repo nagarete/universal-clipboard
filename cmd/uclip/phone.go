@@ -98,6 +98,8 @@ func setupIPhone(ctx context.Context, wifi, reuse bool) error {
 	return installFile(iphoneSettingsPath(), append(settings, '\n'))
 }
 
+var disableIPhoneWifi = iphone.DisableWifi
+
 func addPhoneCommands(cmd *cli.Command) {
 	up := cmd.Command("up")
 	up.Flags = append(up.Flags, &cli.BoolFlag{Name: "external-iphone", Usage: "leave the iPhone bridge to a separate uclip iphone process"})
@@ -111,11 +113,14 @@ func addPhoneCommands(cmd *cli.Command) {
 				if c.NArg() != 0 {
 					return errors.New("usage: uclip iphone disable-wifi")
 				}
+				if _, err := useServiceEnv(); err != nil {
+					return err
+				}
 				id, err := savedPhone()
 				if err != nil {
 					return err
 				}
-				return iphone.DisableWifi(ctx, id)
+				return disableIPhoneWifi(ctx, id)
 			},
 		}},
 	})
@@ -142,7 +147,8 @@ func runIPhone(ctx context.Context, c *cli.Command) error {
 // Update only the selected setting. Preserve other fields, including ones
 // that this version of the CLI doesn't recognize.
 func setPhoneSync(action string, useIPhone, useAndroid bool) error {
-	if err := useServiceEnv(); err != nil {
+	serviceStatus, err := useServiceEnv()
+	if err != nil {
 		return err
 	}
 	if useIPhone {
@@ -161,7 +167,7 @@ func setPhoneSync(action string, useIPhone, useAndroid bool) error {
 			return errors.New("no paired Android phone. Run uclip setup --android")
 		}
 	}
-	serviceErr := checkService()
+	serviceErr := serviceStatus()
 	if serviceErr != nil && !errors.Is(serviceErr, errNoService) {
 		return serviceErr
 	}
