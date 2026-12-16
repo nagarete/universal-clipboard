@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +23,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/narasaka/universal-clipboard/internal/config"
+	"github.com/narasaka/universal-clipboard/internal/protocol"
 )
 
 type parsedTask struct {
@@ -67,11 +72,8 @@ func TestLogonTaskKeepsSetupEnvironment(t *testing.T) {
 	shell := t.TempDir()
 	t.Chdir(shell)
 	want := map[string]string{
-		"XDG_CONFIG_HOME":            `R&D cfg %USERPROFILE%`,
-		"TS_SOCKET":                  `\\.\pipe\tailscale "test"\`,
-		"ADB_SERVER_SOCKET":          "tcp:localhost:5038",
-		"ANDROID_ADB_SERVER_ADDRESS": "192.0.2.8",
-		"ANDROID_ADB_SERVER_PORT":    "15041",
+		"XDG_CONFIG_HOME": `R&D cfg %USERPROFILE%`,
+		"TS_SOCKET":       `\\.\pipe\tailscale "test"\`,
 	}
 	for key, value := range want {
 		t.Setenv(key, value)
@@ -141,7 +143,7 @@ func TestServiceConfigKeepsOneDeviceID(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(`{"port": 9000}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"port": 9000, "custom": {"keep": true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadServiceConfig()
@@ -154,6 +156,41 @@ func TestServiceConfigKeepsOneDeviceID(t *testing.T) {
 	}
 	if cfg.DeviceID != service.DeviceID || service.Port != 9000 {
 		t.Fatalf("setup expects device %s on port %d, service uses %s on port %d", cfg.DeviceID, cfg.Port, service.DeviceID, service.Port)
+	}
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"keep": true`) {
+		t.Fatalf("saving the device ID dropped a setting:\n%s", data)
+	}
+}
+
+func TestServiceConfigKeepsALinkedConfig(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	target := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(target, []byte(`{"port": 9000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := config.DefaultPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("symlinks do not resolve here: %v", err)
+	}
+	cfg, err := loadServiceConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("config.json is no longer a link: %v", err)
+	}
+	saved, err := config.Load(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.DeviceID != cfg.DeviceID {
+		t.Fatalf("linked config has device %s, setup expects %s", saved.DeviceID, cfg.DeviceID)
 	}
 }
 
@@ -201,5 +238,89 @@ func TestStopWithoutServiceExplainsNothingIsInstalled(t *testing.T) {
 	useTestService(t)
 	if err := manageService("stop"); !errors.Is(err, errNoService) {
 		t.Fatalf("stop returned %v, want %v", err, errNoService)
+	}
+}
+
+func fakeSchtasks(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "schtasks.cmd"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestTaskLookupTellsAMissingTaskFromAFailingScheduler(t *testing.T) {
+	useTestService(t)
+	listing := func(name string) string {
+		return `@if "%2"=="/FO" (echo "\` + name + `","N/A","Ready"& exit /b 0)` + "\r\n"
+	}
+	for _, tc := range []struct {
+		name, script, message string
+		absent                bool
+	}{
+		{"scheduler unavailable", "@exit /b 1\r\n", "exit status 1", false},
+		{"listed but unreadable", listing(taskName()) + "@echo ERROR: Access is denied.>&2\r\n@exit /b 1\r\n", "Access is denied", false},
+		{"absent", listing(taskName()+"-other") + "@exit /b 1\r\n", errNoService.Error(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeSchtasks(t, tc.script)
+			_, err := registeredTask()
+			if err == nil || errors.Is(err, errNoService) != tc.absent || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("got %v, want an error with %q, missing task %v", err, tc.message, tc.absent)
+			}
+		})
+	}
+}
+
+func unusedPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func TestStartRunsATaskThatExitsAtOnceOnlyAFewTimes(t *testing.T) {
+	useTestService(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeSchtasks(t, `@echo run>>"`+runs+`"`+"\r\n")
+	if err := startService(context.Background(), &config.Config{Port: unusedPort(t), DeviceID: "service"}); err == nil {
+		t.Fatal("started a task that never ran UClip")
+	}
+	data, _ := os.ReadFile(runs)
+	if n := strings.Count(string(data), "run"); n == 0 || n > 5 {
+		t.Fatalf("ran the task %d times", n)
+	}
+}
+
+func TestSetupNeedsThePortAndTheServiceDeviceID(t *testing.T) {
+	useTestService(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(protocol.PeerHealth{Version: "test", DeviceID: "foreground"})
+	}))
+	defer server.Close()
+	cfg := &config.Config{Port: server.Listener.Addr().(*net.TCPAddr).Port, DeviceID: "service"}
+	if err := checkForeground(context.Background(), cfg.Port); err == nil {
+		t.Fatal("setup would start UClip on a port another UClip uses")
+	}
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := startService(ctx, cfg); err == nil {
+		t.Fatal("start accepted a UClip with another device ID")
+	}
+}
+
+func TestLogStaysInTheUserCacheWithoutLocalAppData(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", "")
+	if path := logPath(); !filepath.IsAbs(path) {
+		t.Fatalf("service logs to %s, relative to its working directory", path)
 	}
 }

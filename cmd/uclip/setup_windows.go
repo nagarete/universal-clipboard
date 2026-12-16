@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -39,7 +38,7 @@ var taskName = func() string {
 	return "UClip"
 }
 
-var taskEnvKeys = []string{"XDG_CONFIG_HOME", "TS_SOCKET", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"}
+var taskEnvKeys = []string{"XDG_CONFIG_HOME", "TS_SOCKET"}
 
 var taskEnvArg = regexp.MustCompile(`--task-env=([A-Za-z0-9_-]+)`)
 
@@ -48,8 +47,7 @@ var errAddrInUse error = windows.WSAEADDRINUSE
 var stopEvent = windows.StringToUTF16Ptr(`Local\dev.narasaka.uclip.stop`)
 
 func logPath() string {
-	dir, _ := os.UserCacheDir()
-	return filepath.Join(dir, "uclip", "uclip.log")
+	return filepath.Join(filepath.Dir(config.CacheDir()), "uclip.log")
 }
 
 func taskXML(bin, sid string, env []string) string {
@@ -139,20 +137,30 @@ func loadServiceConfig() (*config.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var saved struct {
-		DeviceID string `json:"device_id"`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+		return nil, errors.New("expected a JSON object in config.json")
 	}
-	if err := json.Unmarshal(data, &saved); err != nil {
+	var saved string
+	if json.Unmarshal(fields["device_id"], &saved) == nil && saved != "" {
+		return cfg, nil
+	}
+	if fields["device_id"], err = json.Marshal(cfg.DeviceID); err != nil {
 		return nil, err
 	}
-	if saved.DeviceID == "" {
-		if err := config.Save(path, cfg); err != nil {
-			return nil, fmt.Errorf("save the UClip device ID: %w", err)
-		}
+	if data, err = json.MarshalIndent(fields, "", "  "); err != nil {
+		return nil, err
+	}
+	if err := installFile(path, append(data, '\n')); err != nil {
+		return nil, fmt.Errorf("save the UClip device ID: %w", err)
 	}
 	return cfg, nil
 }
@@ -160,27 +168,42 @@ func loadServiceConfig() (*config.Config, error) {
 func schtasks(args ...string) ([]byte, error) {
 	out, err := exec.Command("schtasks", args...).CombinedOutput()
 	if err != nil {
-		return out, fmt.Errorf("schtasks %s: %s", args[0], strings.TrimSpace(string(out)))
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return out, fmt.Errorf("schtasks %s: %s", args[0], msg)
+		}
+		return out, fmt.Errorf("schtasks %s: %w", args[0], err)
 	}
 	return out, nil
 }
 
 func registeredTask() ([]byte, error) {
-	task, err := queryTask(taskName())
+	name := taskName()
+	task, err := queryTask(name)
 	if err == nil {
 		return task, nil
 	}
-	var failure taskQueryError
-	if errors.As(err, &failure) {
-		var suffix [8]byte
-		rand.Read(suffix[:])
-		_, absentErr := queryTask(taskName() + "-absent-" + hex.EncodeToString(suffix[:]))
-		var absent taskQueryError
-		if errors.As(absentErr, &absent) && absent == failure {
-			return nil, errNoService
+	listed, listErr := taskListed(name)
+	if listErr != nil {
+		return nil, fmt.Errorf("read the UClip task: %w. List scheduled tasks: %w", err, listErr)
+	}
+	if !listed {
+		return nil, errNoService
+	}
+	return nil, fmt.Errorf("read the UClip task: %w. Run uclip setup to repair it", err)
+}
+
+func taskListed(name string) (bool, error) {
+	out, err := schtasks("/Query", "/FO", "CSV", "/NH")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		field, _, _ := strings.Cut(strings.TrimSpace(line), ",")
+		if strings.EqualFold(field, `"\`+name+`"`) {
+			return true, nil
 		}
 	}
-	return nil, fmt.Errorf("read the UClip task: %w", err)
+	return false, nil
 }
 
 func serviceRunning() (bool, error) {
@@ -217,20 +240,27 @@ func stopService() (bool, error) {
 	return true, fmt.Errorf("UClip is still stopping. Check %s", logPath())
 }
 
-func checkForeground(ctx context.Context, cfg *config.Config) error {
+func checkForeground(ctx context.Context, port int) error {
 	running, err := serviceRunning()
 	if err != nil {
 		return err
 	}
-	if !running && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", cfg.Port)).DeviceID == cfg.DeviceID {
+	if !running && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", port)).DeviceID != "" {
 		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
 	}
 	return nil
 }
 
+const (
+	maxTaskRuns   = 3
+	taskRunWindow = 2 * time.Second
+)
+
 func startService(ctx context.Context, cfg *config.Config) error {
 	address := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
 	var runErr error
+	var lastRun time.Time
+	runs := 0
 	started := false
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		running, err := serviceRunning()
@@ -244,8 +274,13 @@ func startService(ctx context.Context, cfg *config.Config) error {
 			return fmt.Errorf("UClip stopped while starting. Check %s", logPath())
 		}
 		started = running
-		if !running {
+		if !running && time.Since(lastRun) >= taskRunWindow {
+			if runs == maxTaskRuns {
+				break
+			}
 			_, runErr = schtasks("/Run", "/TN", taskName())
+			lastRun = time.Now()
+			runs++
 		}
 		select {
 		case <-ctx.Done():
@@ -280,7 +315,7 @@ func manageService(action string) error {
 		return err
 	}
 	ctx := context.Background()
-	if err := checkForeground(ctx, cfg); err != nil {
+	if err := checkForeground(ctx, cfg.Port); err != nil {
 		return err
 	}
 	return startService(ctx, cfg)
@@ -365,7 +400,7 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	if err := checkForeground(ctx, cfg); err != nil {
+	if err := checkForeground(ctx, cfg.Port); err != nil {
 		return err
 	}
 	account, err := user.Current()
@@ -432,16 +467,15 @@ func restartUpgradedServices(bin string) error {
 	return startService(context.Background(), cfg)
 }
 
-type taskQueryError string
-
-func (e taskQueryError) Error() string { return string(e) }
-
 func queryTask(name string) ([]byte, error) {
 	cmd := exec.Command("schtasks", "/Query", "/TN", name, "/XML")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 	out, err := cmd.Output()
-	if exit, ok := err.(*exec.ExitError); ok {
-		return nil, taskQueryError(strings.TrimSpace(string(exit.Stderr)))
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if stderr := strings.TrimSpace(string(exit.Stderr)); stderr != "" {
+			return nil, errors.New(stderr)
+		}
 	}
 	return out, err
 }
