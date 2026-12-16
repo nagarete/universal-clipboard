@@ -50,25 +50,20 @@ func (s snapshot) text() string {
 	return ""
 }
 
-func (s snapshot) withholdsText() bool {
+func (s snapshot) listsTextAfterRichFormat() bool {
 	for _, raw := range s.items {
 		item, _ := raw.(dict)
 		types, _ := item["types"].([]any)
-		data, _ := item["data"].(dict)
-		offered, resolved := false, false
-		for _, v := range types {
-			name, _ := v.(string)
-			if !slices.Contains(textTypes, name) {
-				continue
-			}
-			offered = true
-			entry, _ := data[name].(dict)
-			if _, ok := entry["data"].([]byte); ok {
-				resolved = true
-			}
+		if len(types) == 0 {
+			continue
 		}
-		if offered && !resolved {
-			return true
+		if first, _ := types[0].(string); slices.Contains(textTypes, first) {
+			continue
+		}
+		for _, v := range types[1:] {
+			if name, ok := v.(string); ok && slices.Contains(textTypes, name) {
+				return true
+			}
 		}
 	}
 	return false

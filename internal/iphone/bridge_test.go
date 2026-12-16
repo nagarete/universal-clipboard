@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,23 +109,46 @@ func TestLiveOnlyTextSync(t *testing.T) {
 
 func TestSyncTextListedAfterRichFormats(t *testing.T) {
 	const rich = "com.apple.uikit.attributedstring"
+	const message = "copied from Messages"
+	messages := []any{rich, textTypes[0]}
+	notes := []any{textTypes[0], rich}
 	for _, tc := range []struct {
 		name      string
+		types     []any
 		secondary dict
 		resolved  dict
-		want      string
+		want      []string
 		policies  string
 	}{
 		{
-			name:      "unresolved plain text",
+			name:      "messages with missing plain text",
+			types:     messages,
 			secondary: dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{}},
-			resolved:  dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte("copied from Messages")}},
-			want:      "copied from Messages",
+			resolved:  dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte(message)}},
+			want:      []string{message},
 			policies:  "allPromised allPromised promiseSecondary allResolved",
 		},
 		{
-			name:      "empty plain text",
+			name:      "messages with empty plain text",
+			types:     messages,
 			secondary: dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte{}}},
+			resolved:  dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte(message)}},
+			want:      []string{message},
+			policies:  "allPromised allPromised promiseSecondary allResolved",
+		},
+		{
+			name:      "messages with plain text already sent",
+			types:     messages,
+			secondary: dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte(message)}},
+			resolved:  dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte("resolved again")}},
+			want:      []string{message},
+			policies:  "allPromised allPromised promiseSecondary",
+		},
+		{
+			name:      "notes with empty plain text first",
+			types:     notes,
+			secondary: dict{textTypes[0]: dict{"data": []byte{}}, rich: dict{}},
+			resolved:  dict{textTypes[0]: dict{"data": []byte(message)}, rich: dict{"data": []byte("rich")}},
 			policies:  "allPromised allPromised promiseSecondary",
 		},
 	} {
@@ -160,7 +184,7 @@ func TestSyncTextListedAfterRichFormats(t *testing.T) {
 					}
 				}
 				count := int64(min(len(policies), 2))
-				return snapshot{revision{"board", count}, []any{dict{"types": []any{rich, textTypes[0]}, "data": data}}}, nil
+				return snapshot{revision{"board", count}, []any{dict{"types": tc.types, "data": data}}}, nil
 			}
 			err := syncText(ctx, request, events, server.URL, 100)
 			if err == nil || err.Error() != "iPhone notifications stopped" {
@@ -173,7 +197,7 @@ func TestSyncTextListedAfterRichFormats(t *testing.T) {
 			for len(pushed) > 0 {
 				got = append(got, <-pushed)
 			}
-			if strings.Join(got, "|") != tc.want {
+			if !slices.Equal(got, tc.want) {
 				t.Errorf("pushed %q, want %q", got, tc.want)
 			}
 		})
