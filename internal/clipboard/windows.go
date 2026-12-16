@@ -31,6 +31,8 @@ var (
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormat    = user32.NewProc("RegisterClipboardFormatW")
 	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
+	procCreateWindowEx             = user32.NewProc("CreateWindowExW")
+	procDestroyWindow              = user32.NewProc("DestroyWindow")
 
 	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
 	procGlobalFree    = kernel32.NewProc("GlobalFree")
@@ -43,7 +45,10 @@ var (
 const (
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
+	hwndMessage   = ^uintptr(2)
 )
+
+var staticWindowClass = windows.StringToUTF16Ptr("STATIC")
 
 type privacyMarkers struct {
 	privateIfPresent []uintptr
@@ -115,6 +120,21 @@ func (b *windowsBackend) Name() string {
 func (b *windowsBackend) Close() error { return nil }
 
 func withClipboard(ctx context.Context, fn func() error) error {
+	return openClipboard(ctx, 0, fn)
+}
+
+func withOwnedClipboard(ctx context.Context, fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	owner, _, err := procCreateWindowEx.Call(0, uintptr(unsafe.Pointer(staticWindowClass)), 0, 0, 0, 0, 0, 0, hwndMessage, 0, 0, 0)
+	if owner == 0 {
+		return fmt.Errorf("create clipboard owner window: %w", err)
+	}
+	defer procDestroyWindow.Call(owner)
+	return openClipboard(ctx, owner, fn)
+}
+
+func openClipboard(ctx context.Context, owner uintptr, fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
@@ -123,13 +143,13 @@ func withClipboard(ctx context.Context, fn func() error) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("open clipboard: %w", err)
 		}
-		ok, _, err := procOpenClipboard.Call(0)
+		ok, _, err := procOpenClipboard.Call(owner)
 		if ok != 0 {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("open clipboard: %w", err)
+			return fmt.Errorf("open clipboard: %w (last error: %v)", ctx.Err(), err)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -174,22 +194,25 @@ func getData(format uintptr, limit int) ([]byte, bool) {
 	return data, true
 }
 
-func setData(format uintptr, data []byte) error {
+func globalCopy(data []byte) (uintptr, error) {
 	h, _, err := procGlobalAlloc.Call(gmemMoveable, uintptr(len(data)))
 	if h == 0 {
-		return fmt.Errorf("GlobalAlloc: %w", err)
+		return 0, fmt.Errorf("GlobalAlloc: %w", err)
 	}
 	p, _, err := procGlobalLock.Call(h)
 	if p == 0 {
 		procGlobalFree.Call(h)
-		return fmt.Errorf("GlobalLock: %w", err)
+		return 0, fmt.Errorf("GlobalLock: %w", err)
 	}
 	if len(data) > 0 {
 		procRtlMoveMemory.Call(p, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
 	}
 	procGlobalUnlock.Call(h)
+	return h, nil
+}
+
+func setHandle(format, h uintptr) error {
 	if ok, _, err := procSetClipboardData.Call(format, h); ok == 0 {
-		procGlobalFree.Call(h)
 		return fmt.Errorf("SetClipboardData: %w", err)
 	}
 	return nil
@@ -277,13 +300,27 @@ func (b *windowsBackend) Write(ctx context.Context, item *protocol.ClipboardItem
 	for i, u := range units {
 		binary.LittleEndian.PutUint16(data[2*i:], u)
 	}
+	h, err := globalCopy(data)
+	if err != nil {
+		return err
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			procGlobalFree.Call(h)
+		}
+	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	err = withClipboard(ctx, func() error {
+	err = withOwnedClipboard(ctx, func() error {
 		if ok, _, err := procEmptyClipboard.Call(); ok == 0 {
 			return fmt.Errorf("EmptyClipboard: %w", err)
 		}
-		return setData(cfUnicodeText, data)
+		if err := setHandle(cfUnicodeText, h); err != nil {
+			return err
+		}
+		transferred = true
+		return nil
 	})
 	if err == nil {
 		b.written = strings.ReplaceAll(text, "\r\n", "\n")

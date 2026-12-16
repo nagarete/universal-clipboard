@@ -5,6 +5,8 @@ package clipboard
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -41,7 +43,7 @@ func utf16Bytes(s string) []byte {
 
 func copyFromAnotherApp(t *testing.T, text string, formats map[string][]byte) {
 	t.Helper()
-	err := withClipboard(context.Background(), func() error {
+	err := withOwnedClipboard(context.Background(), func() error {
 		procEmptyClipboard.Call()
 		if err := setData(cfUnicodeText, utf16Bytes(text)); err != nil {
 			return err
@@ -56,6 +58,18 @@ func copyFromAnotherApp(t *testing.T, text string, formats map[string][]byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func setData(format uintptr, data []byte) error {
+	h, err := globalCopy(data)
+	if err != nil {
+		return err
+	}
+	if err := setHandle(format, h); err != nil {
+		procGlobalFree.Call(h)
+		return err
+	}
+	return nil
 }
 
 func readText(t *testing.T, b *windowsBackend) string {
@@ -163,7 +177,7 @@ func TestWindowsWatchSkipsOwnWrites(t *testing.T) {
 
 func TestWindowsReadsTextFromOversizedAllocation(t *testing.T) {
 	b := disposableClipboard(t)
-	err := withClipboard(context.Background(), func() error {
+	err := withOwnedClipboard(context.Background(), func() error {
 		procEmptyClipboard.Call()
 		return setData(cfUnicodeText, append(utf16Bytes("padded"), make([]byte, 64)...))
 	})
@@ -172,5 +186,69 @@ func TestWindowsReadsTextFromOversizedAllocation(t *testing.T) {
 	}
 	if got := readText(t, b); got != "padded" {
 		t.Fatalf("read %q", got)
+	}
+}
+
+func messageOnlyWindowsOfThisProcess() int {
+	findWindowEx := user32.NewProc("FindWindowExW")
+	count := 0
+	var hwnd uintptr
+	for {
+		hwnd, _, _ = findWindowEx.Call(hwndMessage, hwnd, 0, 0)
+		if hwnd == 0 {
+			return count
+		}
+		var pid uint32
+		windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid)
+		if pid == windows.GetCurrentProcessId() {
+			count++
+		}
+	}
+}
+
+func TestWindowsWriteDoesNotLeakClipboardOwnerWindows(t *testing.T) {
+	b := disposableClipboard(t)
+	before := messageOnlyWindowsOfThisProcess()
+	for i := range 20 {
+		if err := b.Write(context.Background(), &protocol.ClipboardItem{Kind: protocol.KindText, Data: []byte(fmt.Sprintf("write %d", i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := messageOnlyWindowsOfThisProcess(); after != before {
+		t.Fatalf("process has %d message-only windows after writes, want %d", after, before)
+	}
+	if got := readText(t, b); got != "write 19" {
+		t.Fatalf("read %q", got)
+	}
+}
+
+func TestWindowsClipboardWaitReportsCancellation(t *testing.T) {
+	held := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- withOwnedClipboard(context.Background(), func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-done:
+		t.Fatalf("hold clipboard: %v", err)
+	}
+	defer func() {
+		close(release)
+		<-done
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	err := withClipboard(ctx, func() error {
+		t.Error("opened a clipboard another thread holds")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
 	}
 }
