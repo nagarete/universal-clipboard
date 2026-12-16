@@ -146,6 +146,25 @@ func TestStartReadsTheConfigOfTheLogonTask(t *testing.T) {
 	}
 }
 
+func TestStartKeepsTheDefaultProfileOfTheLogonTask(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	os.Unsetenv("XDG_CONFIG_HOME")
+	env, err := setupEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskXML(`C:\uclip.exe`, "S-1-5-21-1", env)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "shell config"))
+	if err := useTaskEnv([]byte(task)); err != nil {
+		t.Fatal(err)
+	}
+	if path, want := config.DefaultPath(), filepath.Join(home, ".config", "uclip", "config.json"); path != want {
+		t.Fatalf("uclip start checks %s, want %s", path, want)
+	}
+}
+
 func TestServiceConfigKeepsOneDeviceID(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	path := config.DefaultPath()

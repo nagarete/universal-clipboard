@@ -92,24 +92,19 @@ func taskArgs(bin string, env []string) string {
 }
 
 func setupEnv() ([]string, error) {
-	keys := desktopEnvKeys
-	if _, err := loadAndroidPairing(); err == nil {
-		keys = taskEnvKeys
+	configHome, err := filepath.Abs(filepath.Dir(filepath.Dir(config.DefaultPath())))
+	if err != nil {
+		return nil, fmt.Errorf("resolve the UClip config folder: %w", err)
 	}
-	var env []string
+	env := []string{"XDG_CONFIG_HOME=" + configHome}
+	keys := []string{"TS_SOCKET"}
+	if _, err := loadAndroidPairing(); err == nil {
+		keys = append(keys, androidEnvKeys...)
+	}
 	for _, key := range keys {
-		value := os.Getenv(key)
-		if value == "" {
-			continue
+		if value := os.Getenv(key); value != "" {
+			env = append(env, key+"="+value)
 		}
-		if key == "XDG_CONFIG_HOME" {
-			absolute, err := filepath.Abs(value)
-			if err != nil {
-				return nil, fmt.Errorf("resolve XDG_CONFIG_HOME: %w", err)
-			}
-			value = absolute
-		}
-		env = append(env, key+"="+value)
 	}
 	return env, nil
 }
@@ -256,11 +251,26 @@ func checkService() error {
 	return useTaskEnv(task)
 }
 
-func useServiceEnv() error {
-	if err := checkService(); err != nil && !errors.Is(err, errNoService) {
-		return err
+var errRunningWithoutTask = errors.New("UClip is running without its login task, so sync is still active and phone settings were not changed. Run uclip stop, then uclip setup")
+
+func useServiceEnv() (func() error, error) {
+	serviceErr := checkService()
+	if serviceErr != nil && !errors.Is(serviceErr, errNoService) {
+		return nil, serviceErr
 	}
-	return nil
+	return func() error {
+		if serviceErr == nil {
+			return nil
+		}
+		running, err := serviceRunning()
+		if err != nil {
+			return err
+		}
+		if running {
+			return errRunningWithoutTask
+		}
+		return serviceErr
+	}, nil
 }
 
 func checkForeground(ctx context.Context, port int) error {
