@@ -87,11 +87,11 @@ func waitUSB(ctx context.Context, id string) (ios.DeviceEntry, error) {
 	animate := term.IsTerminal(int(os.Stderr.Fd())) && os.Getenv("TERM") != "dumb"
 	frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 	for waiting := false; ; waiting = true {
-		list, err := muxRequest(ctx, (*ios.UsbMuxConnection).ListDevices) // Plugging in the first phone can start usbmuxd.
+		list, muxErr := muxRequest(ctx, (*ios.UsbMuxConnection).ListDevices) // Plugging in the first phone can start usbmuxd.
 		if ctx.Err() != nil {
 			return ios.DeviceEntry{}, ctx.Err()
 		}
-		if runtime.GOOS == "windows" && errors.Is(err, wsaeconnrefused) {
+		if runtime.GOOS == "windows" && errors.Is(muxErr, wsaeconnrefused) {
 			return ios.DeviceEntry{}, errors.New("Apple's USB service is not running. Install the Apple Devices app from the Microsoft Store, or restart Apple Mobile Device Service, then rerun setup")
 		}
 		d, err := usbPhone(list.DeviceList, "")
@@ -124,7 +124,11 @@ func waitUSB(ctx context.Context, id string) (ios.DeviceEntry, error) {
 			select {
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return d, errors.New("no iPhone detected. Check the USB data cable and " + usbmuxd() + ", then rerun setup")
+					hint := "no iPhone detected. Check the USB data cable and " + usbmuxd() + ", then rerun setup"
+					if muxErr != nil {
+						return d, fmt.Errorf("%s: %w", hint, muxErr)
+					}
+					return d, errors.New(hint)
 				}
 				return d, ctx.Err()
 			case <-time.After(100 * time.Millisecond):
