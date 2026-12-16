@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -117,16 +116,6 @@ func TestTrustedUSBSetup(t *testing.T) {
 	}
 	if _, err := Pair(t.Context(), "other", true); err == nil {
 		t.Fatal("accepted different device")
-	}
-}
-
-func TestWaitTimeoutNamesMuxError(t *testing.T) {
-	t.Setenv("USBMUXD_SOCKET_ADDRESS", "tcp://127.0.0.1:not-a-port")
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	_, err := waitUSB(ctx, "")
-	if err == nil || !strings.Contains(err.Error(), "not-a-port") {
-		t.Fatalf("got %v, want the usbmuxd dial error", err)
 	}
 }
 
@@ -264,5 +253,16 @@ func TestStalledMuxFallsBackToSavedPair(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("ReadPair did not respect context")
+	}
+}
+
+func TestWaitTimeoutNamesMuxError(t *testing.T) {
+	t.Setenv("USBMUXD_SOCKET_ADDRESS", "tcp://127.0.0.1:not-a-port")
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err := waitUSB(ctx, "")
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		t.Fatalf("got %v, want the usbmuxd dial error", err)
 	}
 }
