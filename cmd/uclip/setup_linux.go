@@ -187,7 +187,6 @@ func checkService() error {
 	return nil
 }
 
-// Restart the service to apply settings, but start it only when asked.
 func restartService(start bool) error {
 	action := "try-restart"
 	if start {

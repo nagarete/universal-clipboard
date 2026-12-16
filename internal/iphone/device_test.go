@@ -42,7 +42,6 @@ func TestUSBSelection(t *testing.T) {
 func TestTrustedUSBSetup(t *testing.T) {
 	// Serve a paired usbmuxd device and its lockdown requests over a private socket.
 	path := filepath.Join(t.TempDir(), "mux")
-	// A Windows path contains a colon, which would otherwise mean TCP.
 	t.Setenv("USBMUXD_SOCKET_ADDRESS", "unix://"+path)
 	listener, err := net.Listen("unix", path)
 	if err != nil {

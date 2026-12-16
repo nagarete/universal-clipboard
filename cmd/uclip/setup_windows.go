@@ -128,7 +128,6 @@ func checkForeground(ctx context.Context, port int) error {
 	return nil
 }
 
-// Restart the service to apply settings, but start it only when asked.
 func restartService(start bool) error {
 	running := serviceRunning()
 	if err := stopService(); err != nil {
