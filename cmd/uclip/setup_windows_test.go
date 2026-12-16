@@ -72,11 +72,20 @@ func TestLogonTaskKeepsSetupEnvironment(t *testing.T) {
 	shell := t.TempDir()
 	t.Chdir(shell)
 	want := map[string]string{
-		"XDG_CONFIG_HOME": `R&D cfg %USERPROFILE%`,
-		"TS_SOCKET":       `\\.\pipe\tailscale "test"\`,
+		"XDG_CONFIG_HOME":            `R&D cfg %USERPROFILE%`,
+		"TS_SOCKET":                  `\\.\pipe\tailscale "test"\`,
+		"ADB_SERVER_SOCKET":          "tcp:localhost:5038",
+		"ANDROID_ADB_SERVER_ADDRESS": "192.0.2.8",
+		"ANDROID_ADB_SERVER_PORT":    "15041",
 	}
 	for key, value := range want {
 		t.Setenv(key, value)
+	}
+	if env, err := setupEnv(); err != nil || len(env) != 2 {
+		t.Fatalf("setup without Android keeps %q (%v)", env, err)
+	}
+	if err := installFile(androidPairingPath(), []byte(`{"serial":"R5CT0000000"}`)); err != nil {
+		t.Fatal(err)
 	}
 	env, err := setupEnv()
 	if err != nil {

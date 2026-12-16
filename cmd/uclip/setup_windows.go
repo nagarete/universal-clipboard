@@ -38,7 +38,11 @@ var taskName = func() string {
 	return "UClip"
 }
 
-var taskEnvKeys = []string{"XDG_CONFIG_HOME", "TS_SOCKET"}
+var (
+	desktopEnvKeys = []string{"XDG_CONFIG_HOME", "TS_SOCKET"}
+	androidEnvKeys = []string{"ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"}
+	taskEnvKeys    = slices.Concat(desktopEnvKeys, androidEnvKeys)
+)
 
 var taskEnvArg = regexp.MustCompile(`--task-env=([A-Za-z0-9_-]+)`)
 
@@ -88,8 +92,12 @@ func taskArgs(bin string, env []string) string {
 }
 
 func setupEnv() ([]string, error) {
+	keys := desktopEnvKeys
+	if _, err := loadAndroidPairing(); err == nil {
+		keys = taskEnvKeys
+	}
 	var env []string
-	for _, key := range taskEnvKeys {
+	for _, key := range keys {
 		value := os.Getenv(key)
 		if value == "" {
 			continue
@@ -421,10 +429,6 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 	backend.Close()
-	env, err := setupEnv()
-	if err != nil {
-		return err
-	}
 	cfg, err := loadServiceConfig()
 	if err != nil {
 		return err
@@ -446,6 +450,10 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 		if err := setupAndroid(ctx, wifi, reuse); err != nil {
 			return err
 		}
+	}
+	env, err := setupEnv()
+	if err != nil {
+		return err
 	}
 	account, err := user.Current()
 	if err != nil {
