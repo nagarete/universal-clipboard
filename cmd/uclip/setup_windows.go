@@ -248,6 +248,13 @@ func checkService() error {
 	return useTaskEnv(task)
 }
 
+func useServiceEnv() error {
+	if err := checkService(); err != nil && !errors.Is(err, errNoService) {
+		return err
+	}
+	return nil
+}
+
 func checkForeground(ctx context.Context, port int) error {
 	running, err := serviceRunning()
 	if err != nil {
