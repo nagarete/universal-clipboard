@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -43,7 +46,7 @@ func logPath() string {
 func taskXML(bin, sid string) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>UClip desktop clipboard sync</Description></RegistrationInfo>
+  <RegistrationInfo><Description>UClip desktop clipboard sync</Description><Documentation>%[3]s</Documentation></RegistrationInfo>
   <Triggers><LogonTrigger><UserId>%[2]s</UserId></LogonTrigger></Triggers>
   <Principals>
     <Principal id="Author"><UserId>%[2]s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
@@ -58,7 +61,15 @@ func taskXML(bin, sid string) string {
     <Exec><Command>conhost.exe</Command><Arguments>%[1]s</Arguments></Exec>
   </Actions>
 </Task>
-`, html.EscapeString(taskArgs(bin)), html.EscapeString(sid))
+`, html.EscapeString(taskArgs(bin)), html.EscapeString(sid), installID(bin))
+}
+
+func installID(bin string) string {
+	if resolved, err := filepath.EvalSymlinks(bin); err == nil {
+		bin = resolved
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(bin))))
+	return "uclip-install-" + hex.EncodeToString(sum[:16])
 }
 
 func taskArgs(bin string) string {
@@ -116,7 +127,7 @@ func startService(ctx context.Context, port int) error {
 	address := fmt.Sprintf("127.0.0.1:%d", port)
 	var runErr error
 	started := false
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		running := serviceRunning()
 		if running && daemonHealth(ctx, address).DeviceID != "" {
 			return nil
@@ -127,6 +138,11 @@ func startService(ctx context.Context, port int) error {
 		started = running
 		if !running {
 			_, runErr = schtasks("/Run", "/TN", taskName())
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 	if runErr != nil && !started {
@@ -141,9 +157,6 @@ func manageService(action string) error {
 	}
 	if action == "stop" {
 		return stopService()
-	}
-	if serviceRunning() {
-		return nil
 	}
 	cfg, err := config.Load(config.DefaultPath())
 	if err != nil {
@@ -265,7 +278,7 @@ func restartUpgradedServices(bin string) error {
 	if err != nil {
 		return fmt.Errorf("read the UClip task: %w", err)
 	}
-	if !strings.Contains(strings.ToLower(html.UnescapeString(task)), strings.ToLower(taskArgs(bin))) {
+	if !bytes.Contains(task, []byte(installID(bin))) {
 		return nil
 	}
 	cfg, err := config.Load(config.DefaultPath())
@@ -278,23 +291,12 @@ func restartUpgradedServices(bin string) error {
 	return startService(context.Background(), cfg.Port)
 }
 
-func queryTask() (string, error) {
+func queryTask() ([]byte, error) {
 	cmd := exec.Command("schtasks", "/Query", "/TN", taskName(), "/XML")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 	out, err := cmd.Output()
 	if exit, ok := err.(*exec.ExitError); ok {
-		return "", errors.New(strings.TrimSpace(string(exit.Stderr)))
+		return nil, errors.New(strings.TrimSpace(string(exit.Stderr)))
 	}
-	if err != nil || len(out) == 0 {
-		return "", err
-	}
-	n, err := windows.MultiByteToWideChar(windows.GetACP(), 0, &out[0], int32(len(out)), nil, 0)
-	if err != nil {
-		return "", err
-	}
-	units := make([]uint16, n)
-	if _, err := windows.MultiByteToWideChar(windows.GetACP(), 0, &out[0], int32(len(out)), &units[0], n); err != nil {
-		return "", err
-	}
-	return string(utf16.Decode(units)), nil
+	return out, err
 }

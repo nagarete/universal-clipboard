@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/urfave/cli/v3"
@@ -103,17 +102,11 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	if now, err := os.Stat(bin); err != nil || !os.SameFile(original, now) {
 		return errors.New("UClip changed during upgrade. Run uclip version to check the installed release")
 	}
+	replace := os.Rename
 	if runtime.GOOS == "windows" {
-		removeOldCopies(bin)
-		old := fmt.Sprintf("%s.%d.old", bin, os.Getpid())
-		if err := os.Rename(bin, old); err != nil {
-			return fmt.Errorf("replace %s: %w", bin, err)
-		}
-		if err := os.Rename(candidate, bin); err != nil {
-			os.Rename(old, bin)
-			return fmt.Errorf("replace %s: %w", bin, err)
-		}
-	} else if err := os.Rename(candidate, bin); err != nil {
+		replace = replaceRunningExecutable
+	}
+	if err := replace(candidate, bin); err != nil {
 		return fmt.Errorf("replace %s: %w", bin, err)
 	}
 	fmt.Printf("Installed UClip %s at %s.\n", latest, bin)
@@ -124,23 +117,39 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 	return nil
 }
 
+const oldCopyPrefix = ".uclip-old-"
+
+func replaceRunningExecutable(candidate, bin string) error {
+	removeOldCopies(bin)
+	stage, err := os.MkdirTemp(filepath.Dir(bin), oldCopyPrefix+"*")
+	if err != nil {
+		return err
+	}
+	old := filepath.Join(stage, filepath.Base(bin))
+	if err := os.Rename(bin, old); err != nil {
+		os.Remove(stage)
+		return err
+	}
+	if err := os.Rename(candidate, bin); err != nil {
+		if os.Rename(old, bin) != nil {
+			return fmt.Errorf("%w. The previous UClip is at %s", err, old)
+		}
+		os.Remove(stage)
+		return err
+	}
+	return nil
+}
+
 func removeOldCopies(bin string) {
 	dir, name := filepath.Split(bin)
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if isOldCopy(e.Name(), name) {
-			os.Remove(filepath.Join(dir, e.Name()))
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), oldCopyPrefix) {
+			continue
+		}
+		stage := filepath.Join(dir, e.Name())
+		if os.Remove(filepath.Join(stage, name)) == nil {
+			os.Remove(stage)
 		}
 	}
-}
-
-func isOldCopy(entry, bin string) bool {
-	prefix, suffix := bin+".", ".old"
-	if len(entry) <= len(prefix)+len(suffix) ||
-		!strings.EqualFold(entry[:len(prefix)], prefix) ||
-		!strings.EqualFold(entry[len(entry)-len(suffix):], suffix) {
-		return false
-	}
-	_, err := strconv.ParseUint(entry[len(prefix):len(entry)-len(suffix)], 10, 32)
-	return err == nil
 }
