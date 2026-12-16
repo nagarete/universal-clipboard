@@ -2,10 +2,11 @@
 
 BUILD_FLAGS := -trimpath -ldflags="-s -w"
 DIST := dist
+EXE := $(shell go env GOEXE)
 BINDIR ?= $(HOME)/.local/bin
 
 build:
-	go build $(BUILD_FLAGS) -o "$(DIST)/uclip" ./cmd/uclip
+	go build $(BUILD_FLAGS) -o "$(DIST)/uclip$(EXE)" ./cmd/uclip
 
 build-all:
 	@mkdir -p "$(DIST)"
