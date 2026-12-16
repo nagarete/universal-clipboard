@@ -427,3 +427,50 @@ func TestStopAndUpgradeLeaveOtherUClipSetupsAlone(t *testing.T) {
 		}
 	})
 }
+
+func TestHelperStopsUClip(t *testing.T) {
+	event := os.Getenv("UCLIP_TEST_STOP_EVENT")
+	if event == "" {
+		t.Skip("runs as the concurrent uclip stop of TestUpgradeKeepsUClipStoppedDuringTheTaskLookup")
+	}
+	stopEvent = windows.StringToUTF16Ptr(event)
+	if err := manageService("stop"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpgradeKeepsUClipStoppedDuringTheTaskLookup(t *testing.T) {
+	useTestService(t)
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	go func() {
+		windows.WaitForSingleObject(h, 10_000)
+		windows.CloseHandle(h)
+	}()
+	dir := filepath.Join(t.TempDir(), "service config")
+	if err := config.Save(filepath.Join(dir, "uclip", "config.json"), &config.Config{DeviceID: "service", Port: unusedPort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	bin := `C:\uclip.exe`
+	task := filepath.Join(t.TempDir(), "task.xml")
+	if err := os.WriteFile(task, []byte(taskXML(bin, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	t.Setenv("UCLIP_TEST_STOP_EVENT", windows.UTF16PtrToString(stopEvent))
+	fakeSchtasks(t, `@if "%1"=="/Run" (echo run>>"`+runs+`"& exit /b 0)`+"\r\n"+
+		`@"`+helper+`" -test.run=TestHelperStopsUClip >nul`+"\r\n"+
+		`@type "`+task+`"`+"\r\n")
+	if err := restartUpgradedServices(bin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(runs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upgrade started UClip after uclip stop: %v", err)
+	}
+}

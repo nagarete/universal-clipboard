@@ -536,7 +536,8 @@ func restartUpgradedServices(bin string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := stopService(); err != nil {
+	stopped, err := stopService()
+	if err != nil || !stopped {
 		return err
 	}
 	return startService(context.Background(), cfg)
