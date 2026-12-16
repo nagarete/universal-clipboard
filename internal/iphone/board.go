@@ -50,6 +50,30 @@ func (s snapshot) text() string {
 	return ""
 }
 
+func (s snapshot) withholdsText() bool {
+	for _, raw := range s.items {
+		item, _ := raw.(dict)
+		types, _ := item["types"].([]any)
+		data, _ := item["data"].(dict)
+		offered, resolved := false, false
+		for _, v := range types {
+			name, _ := v.(string)
+			if !slices.Contains(textTypes, name) {
+				continue
+			}
+			offered = true
+			entry, _ := data[name].(dict)
+			if _, ok := entry["data"].([]byte); ok {
+				resolved = true
+			}
+		}
+		if offered && !resolved {
+			return true
+		}
+	}
+	return false
+}
+
 type requestFunc func(dict) (snapshot, error)
 
 func boardClient(conn net.Conn, client *remoteXPC) requestFunc {

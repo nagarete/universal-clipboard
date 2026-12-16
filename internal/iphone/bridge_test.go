@@ -107,46 +107,76 @@ func TestLiveOnlyTextSync(t *testing.T) {
 }
 
 func TestSyncTextListedAfterRichFormats(t *testing.T) {
-	const message = "copied from Messages"
 	const rich = "com.apple.uikit.attributedstring"
-	pushed := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			data, _ := io.ReadAll(r.Body)
-			pushed <- string(data)
-			return
-		}
-		fmt.Fprint(w, ": connected\n\n")
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}))
-	defer server.Close()
+	for _, tc := range []struct {
+		name      string
+		secondary dict
+		resolved  dict
+		want      string
+		policies  string
+	}{
+		{
+			name:      "unresolved plain text",
+			secondary: dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{}},
+			resolved:  dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte("copied from Messages")}},
+			want:      "copied from Messages",
+			policies:  "allPromised allPromised promiseSecondary allResolved",
+		},
+		{
+			name:      "empty plain text",
+			secondary: dict{rich: dict{"data": []byte("rich")}, textTypes[0]: dict{"data": []byte{}}},
+			policies:  "allPromised allPromised promiseSecondary",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			pushed := make(chan string, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					data, _ := io.ReadAll(r.Body)
+					pushed <- string(data)
+					return
+				}
+				fmt.Fprint(w, ": connected\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer server.Close()
 
-	events := make(chan struct{}, 1)
-	events <- struct{}{}
-	close(events)
-	count := int64(0)
-	request := func(req dict) (snapshot, error) {
-		if count < 2 {
-			count++
-		}
-		data := dict{rich: dict{}, textTypes[0]: dict{}}
-		policy := req["dataPolicy"].(dict)
-		if _, ok := policy["promiseSecondary"]; ok {
-			data[rich] = dict{"data": []byte("rich")}
-		}
-		if _, ok := policy["allResolved"]; ok {
-			data[rich] = dict{"data": []byte("rich")}
-			data[textTypes[0]] = dict{"data": []byte(message)}
-		}
-		return snapshot{revision{"board", count}, []any{dict{"types": []any{rich, textTypes[0]}, "data": data}}}, nil
-	}
-	err := syncText(t.Context(), request, events, server.URL, 100)
-	if err == nil || err.Error() != "iPhone notifications stopped" {
-		t.Fatalf("sync: %v", err)
-	}
-	if len(pushed) != 1 || <-pushed != message {
-		t.Error("expected the plain text of the rich copy")
+			events := make(chan struct{}, 1)
+			events <- struct{}{}
+			close(events)
+			var policies []string
+			request := func(req dict) (snapshot, error) {
+				data := dict{}
+				for policy := range req["dataPolicy"].(dict) {
+					policies = append(policies, policy)
+					switch policy {
+					case "promiseSecondary":
+						data = tc.secondary
+					case "allResolved":
+						data = tc.resolved
+					}
+				}
+				count := int64(min(len(policies), 2))
+				return snapshot{revision{"board", count}, []any{dict{"types": []any{rich, textTypes[0]}, "data": data}}}, nil
+			}
+			err := syncText(ctx, request, events, server.URL, 100)
+			if err == nil || err.Error() != "iPhone notifications stopped" {
+				t.Fatalf("sync: %v", err)
+			}
+			if got := strings.Join(policies, " "); got != tc.policies {
+				t.Errorf("policies %q, want %q", got, tc.policies)
+			}
+			var got []string
+			for len(pushed) > 0 {
+				got = append(got, <-pushed)
+			}
+			if strings.Join(got, "|") != tc.want {
+				t.Errorf("pushed %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
