@@ -31,6 +31,8 @@ var (
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormat    = user32.NewProc("RegisterClipboardFormatW")
 	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
+	procCreateWindowEx             = user32.NewProc("CreateWindowExW")
+	procDestroyWindow              = user32.NewProc("DestroyWindow")
 
 	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
 	procGlobalFree    = kernel32.NewProc("GlobalFree")
@@ -43,7 +45,10 @@ var (
 const (
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
+	hwndMessage   = ^uintptr(2)
 )
+
+var staticWindowClass = windows.StringToUTF16Ptr("STATIC")
 
 type privacyMarkers struct {
 	privateIfPresent []uintptr
@@ -115,6 +120,21 @@ func (b *windowsBackend) Name() string {
 func (b *windowsBackend) Close() error { return nil }
 
 func withClipboard(ctx context.Context, fn func() error) error {
+	return openClipboard(ctx, 0, fn)
+}
+
+func withOwnedClipboard(ctx context.Context, fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	owner, _, err := procCreateWindowEx.Call(0, uintptr(unsafe.Pointer(staticWindowClass)), 0, 0, 0, 0, 0, 0, hwndMessage, 0, 0, 0)
+	if owner == 0 {
+		return fmt.Errorf("create clipboard owner window: %w", err)
+	}
+	defer procDestroyWindow.Call(owner)
+	return openClipboard(ctx, owner, fn)
+}
+
+func openClipboard(ctx context.Context, owner uintptr, fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
@@ -123,7 +143,7 @@ func withClipboard(ctx context.Context, fn func() error) error {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("open clipboard: %w", err)
 		}
-		ok, _, err := procOpenClipboard.Call(0)
+		ok, _, err := procOpenClipboard.Call(owner)
 		if ok != 0 {
 			break
 		}
@@ -279,7 +299,7 @@ func (b *windowsBackend) Write(ctx context.Context, item *protocol.ClipboardItem
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	err = withClipboard(ctx, func() error {
+	err = withOwnedClipboard(ctx, func() error {
 		if ok, _, err := procEmptyClipboard.Call(); ok == 0 {
 			return fmt.Errorf("EmptyClipboard: %w", err)
 		}
