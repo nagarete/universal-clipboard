@@ -164,6 +164,20 @@ func TestSetupKeepsTheAdbServerOfTheSameProfile(t *testing.T) {
 		})
 		return taskXML(`C:\uclip.exe`, "S-1-5-21-1", env), adbServer
 	}
+	restored := func(task string) []string {
+		t.Helper()
+		useShell("ADB_SERVER_SOCKET=tcp:localhost:5038", "ANDROID_ADB_SERVER_ADDRESS=192.0.2.9")
+		if err := useTaskEnv([]byte(task)); err != nil {
+			t.Fatal(err)
+		}
+		var env []string
+		for _, key := range adbKeys {
+			if value, ok := os.LookupEnv(key); ok {
+				env = append(env, key+"="+value)
+			}
+		}
+		return env
+	}
 	custom := []string{"ANDROID_ADB_SERVER_ADDRESS=192.0.2.8", "ANDROID_ADB_SERVER_PORT=15041"}
 
 	usePairedProfile()
@@ -177,12 +191,20 @@ func TestSetupKeepsTheAdbServerOfTheSameProfile(t *testing.T) {
 		}
 	}
 	useShell("ANDROID_ADB_SERVER_PORT=5040")
-	if _, adbServer := setup(task, false); !slices.Equal(adbServer, []string{"ANDROID_ADB_SERVER_PORT=5040"}) {
+	shellPort, adbServer := setup(task, false)
+	if !slices.Equal(adbServer, []string{"ANDROID_ADB_SERVER_PORT=5040"}) {
 		t.Fatalf("setup with a shell adb port uses %q", adbServer)
 	}
+	if env := restored(shellPort); !slices.Equal(env, adbServer) {
+		t.Fatalf("the service uses adb server %q, want %q", env, adbServer)
+	}
 	useShell()
-	if _, adbServer := setup(task, true); len(adbServer) != 0 {
+	defaultServer, adbServer := setup(task, true)
+	if len(adbServer) != 0 {
 		t.Fatalf("pairing Android again uses %q, want the default adb server", adbServer)
+	}
+	if env := restored(defaultServer); len(env) != 0 {
+		t.Fatalf("the service uses adb server %q, want the default adb server", env)
 	}
 	usePairedProfile()
 	if _, adbServer := setup(task, false); len(adbServer) != 0 {
@@ -516,4 +538,51 @@ func TestStopAndUpgradeLeaveOtherUClipSetupsAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestHelperStopsUClip(t *testing.T) {
+	event := os.Getenv("UCLIP_TEST_STOP_EVENT")
+	if event == "" {
+		t.Skip("runs as the concurrent uclip stop of TestUpgradeKeepsUClipStoppedDuringTheTaskLookup")
+	}
+	stopEvent = windows.StringToUTF16Ptr(event)
+	if err := manageService("stop"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpgradeKeepsUClipStoppedDuringTheTaskLookup(t *testing.T) {
+	useTestService(t)
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	go func() {
+		windows.WaitForSingleObject(h, 10_000)
+		windows.CloseHandle(h)
+	}()
+	dir := filepath.Join(t.TempDir(), "service config")
+	if err := config.Save(filepath.Join(dir, "uclip", "config.json"), &config.Config{DeviceID: "service", Port: unusedPort(t)}); err != nil {
+		t.Fatal(err)
+	}
+	bin := `C:\uclip.exe`
+	task := filepath.Join(t.TempDir(), "task.xml")
+	if err := os.WriteFile(task, []byte(taskXML(bin, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	t.Setenv("UCLIP_TEST_STOP_EVENT", windows.UTF16PtrToString(stopEvent))
+	fakeSchtasks(t, `@if "%1"=="/Run" (echo run>>"`+runs+`"& exit /b 0)`+"\r\n"+
+		`@"`+helper+`" -test.run=TestHelperStopsUClip >nul`+"\r\n"+
+		`@type "`+task+`"`+"\r\n")
+	if err := restartUpgradedServices(bin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(runs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upgrade started UClip after uclip stop: %v", err)
+	}
 }
