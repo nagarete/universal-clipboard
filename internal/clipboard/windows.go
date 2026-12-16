@@ -253,9 +253,10 @@ func (b *windowsBackend) Read(ctx context.Context) (*protocol.ClipboardItem, err
 }
 
 func (b *windowsBackend) read(ctx context.Context) (*protocol.ClipboardItem, error) {
-	seq := sequence()
+	var seq uint32
 	var text string
 	err := withClipboard(ctx, func() error {
+		seq = sequence()
 		if b.markers.private() || !available(cfUnicodeText) {
 			return nil
 		}
