@@ -33,13 +33,14 @@ func init() {
 	ios.SetLogger(slog.New(slog.DiscardHandler))
 }
 
-// Windows gets usbmuxd from the Apple Devices app or iTunes.
 func usbmuxd() string {
 	if runtime.GOOS == "windows" {
 		return "the Apple Devices app"
 	}
 	return "usbmuxd"
 }
+
+const wsaeconnrefused = syscall.Errno(10061)
 
 func usbPhone(devices []ios.DeviceEntry, id string) (ios.DeviceEntry, error) {
 	var found ios.DeviceEntry
@@ -86,14 +87,11 @@ func waitUSB(ctx context.Context, id string) (ios.DeviceEntry, error) {
 	animate := term.IsTerminal(int(os.Stderr.Fd())) && os.Getenv("TERM") != "dumb"
 	frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 	for waiting := false; ; waiting = true {
-		// Plugging in the first phone can start usbmuxd.
-		list, err := muxRequest(ctx, (*ios.UsbMuxConnection).ListDevices)
+		list, muxErr := muxRequest(ctx, (*ios.UsbMuxConnection).ListDevices) // Plugging in the first phone can start usbmuxd.
 		if ctx.Err() != nil {
 			return ios.DeviceEntry{}, ctx.Err()
 		}
-		// Apple's usbmuxd runs as a Windows service even without a phone.
-		// 10061 is WSAECONNREFUSED, which syscall names only on Windows.
-		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061)) {
+		if runtime.GOOS == "windows" && errors.Is(muxErr, wsaeconnrefused) {
 			return ios.DeviceEntry{}, errors.New("Apple's USB service is not running. Install the Apple Devices app from the Microsoft Store, or restart Apple Mobile Device Service, then rerun setup")
 		}
 		d, err := usbPhone(list.DeviceList, "")
@@ -126,7 +124,11 @@ func waitUSB(ctx context.Context, id string) (ios.DeviceEntry, error) {
 			select {
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return d, errors.New("no iPhone detected. Check the USB data cable and " + usbmuxd() + ", then rerun setup")
+					hint := "no iPhone detected. Check the USB data cable and " + usbmuxd() + ", then rerun setup"
+					if muxErr != nil {
+						return d, fmt.Errorf("%s: %w", hint, muxErr)
+					}
+					return d, errors.New(hint)
 				}
 				return d, ctx.Err()
 			case <-time.After(100 * time.Millisecond):

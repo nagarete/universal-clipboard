@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -24,7 +27,6 @@ import (
 	"github.com/narasaka/universal-clipboard/internal/config"
 )
 
-// Task names are machine-wide, so each user gets their own task.
 func taskName() string {
 	if account, err := user.Current(); err == nil {
 		return "UClip-" + account.Uid
@@ -34,9 +36,6 @@ func taskName() string {
 
 var errAddrInUse error = windows.WSAEADDRINUSE
 
-// Task Scheduler ends only the hidden console, not UClip inside it. The
-// service exits when uclip stop signals this event, so phone bridges shut
-// down cleanly. The event also shows whether the service is running.
 var stopEvent = windows.StringToUTF16Ptr(`Local\dev.narasaka.uclip.stop`)
 
 func logPath() string {
@@ -44,20 +43,16 @@ func logPath() string {
 	return filepath.Join(dir, "uclip", "uclip.log")
 }
 
-// The task runs at login with the user's desktop clipboard. Windows
-// Terminal would open a window for a console program, so a headless
-// console hosts it instead. Laptops keep syncing on battery. A restart
-// queues behind the console of the service that just stopped.
 func taskXML(bin, sid string) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>UClip desktop clipboard sync</Description></RegistrationInfo>
+  <RegistrationInfo><Description>UClip desktop clipboard sync</Description><Documentation>%[3]s</Documentation></RegistrationInfo>
   <Triggers><LogonTrigger><UserId>%[2]s</UserId></LogonTrigger></Triggers>
   <Principals>
     <Principal id="Author"><UserId>%[2]s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -66,7 +61,15 @@ func taskXML(bin, sid string) string {
     <Exec><Command>conhost.exe</Command><Arguments>%[1]s</Arguments></Exec>
   </Actions>
 </Task>
-`, html.EscapeString(taskArgs(bin)), html.EscapeString(sid))
+`, html.EscapeString(taskArgs(bin)), html.EscapeString(sid), installID(bin))
+}
+
+func installID(bin string) string {
+	if resolved, err := filepath.EvalSymlinks(bin); err == nil {
+		bin = resolved
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(bin))))
+	return "uclip-install-" + hex.EncodeToString(sum[:16])
 }
 
 func taskArgs(bin string) string {
@@ -120,7 +123,6 @@ func checkService() error {
 	return nil
 }
 
-// The service cannot listen while a foreground daemon holds the port.
 func checkForeground(ctx context.Context, port int) error {
 	if !serviceRunning() && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", port)).DeviceID != "" {
 		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
@@ -128,8 +130,39 @@ func checkForeground(ctx context.Context, port int) error {
 	return nil
 }
 
-// Restart the service to apply settings, but start it only when asked.
+func startService(ctx context.Context, port int) error {
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	var runErr error
+	started := false
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		running := serviceRunning()
+		if running && daemonHealth(ctx, address).DeviceID != "" {
+			return nil
+		}
+		if started && !running {
+			return fmt.Errorf("UClip stopped while starting. Check %s", logPath())
+		}
+		started = running
+		if !running {
+			_, runErr = schtasks("/Run", "/TN", taskName())
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if runErr != nil && !started {
+		return runErr
+	}
+	return fmt.Errorf("UClip did not start. Check %s", logPath())
+}
+
 func restartService(start bool) error {
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		return err
+	}
 	running := serviceRunning()
 	if err := stopService(); err != nil {
 		return err
@@ -137,8 +170,7 @@ func restartService(start bool) error {
 	if !running && !start {
 		return nil
 	}
-	_, err := schtasks("/Run", "/TN", taskName())
-	return err
+	return startService(context.Background(), cfg.Port)
 }
 
 func manageService(action string) error {
@@ -148,11 +180,15 @@ func manageService(action string) error {
 	if action == "stop" {
 		return stopService()
 	}
-	if serviceRunning() {
-		return nil
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		return err
 	}
-	_, err := schtasks("/Run", "/TN", taskName())
-	return err
+	ctx := context.Background()
+	if err := checkForeground(ctx, cfg.Port); err != nil {
+		return err
+	}
+	return startService(ctx, cfg.Port)
 }
 
 func setupFlags() []cli.Flag { return phoneSetupFlags() }
@@ -164,11 +200,17 @@ func addPlatformCommands(cmd *cli.Command) {
 	addPhoneCommands(cmd)
 }
 
-// The scheduled task has no visible console, so the service writes to a
-// log file and keeps the previous run's log beside it.
 func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	if !c.Bool("service") {
 		return ctx, nil
+	}
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		return ctx, fmt.Errorf("create stop event: %w", err)
+	}
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		windows.CloseHandle(h)
+		return ctx, errors.New("UClip is already running")
 	}
 	path := logPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -183,10 +225,6 @@ func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	log.SetOutput(f)
 	debug.SetCrashOutput(f, debug.CrashOptions{})
 
-	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
-	if h == 0 {
-		return ctx, fmt.Errorf("create stop event: %w", err)
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	go func() {
 		windows.WaitForSingleObject(h, windows.INFINITE)
@@ -196,11 +234,9 @@ func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 }
 
 func runSetup(ctx context.Context, c *cli.Command) error {
-	useIPhone, useAndroid := c.Bool("iphone"), c.Bool("android")
-	wifi, reuse := c.Bool("wifi"), c.Bool("reuse")
-	hasPhone := useIPhone || useAndroid
-	if c.NArg() != 0 || (useIPhone && useAndroid) || (!hasPhone && (wifi || reuse)) {
-		return fmt.Errorf("usage: uclip setup [--iphone | --android] [--wifi] [--reuse]")
+	useIPhone, wifi, reuse := c.Bool("iphone"), c.Bool("wifi"), c.Bool("reuse")
+	if c.NArg() != 0 || (!useIPhone && (wifi || reuse)) {
+		return fmt.Errorf("usage: uclip setup [--iphone] [--wifi] [--reuse]")
 	}
 	bin, err := os.Executable()
 	if err != nil {
@@ -228,20 +264,9 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 			return err
 		}
 	}
-	if useAndroid {
-		if err := setupAndroid(ctx, wifi, reuse); err != nil {
-			return err
-		}
-	}
 	account, err := user.Current()
 	if err != nil {
 		return err
-	}
-	// schtasks reads task XML only as UTF-16.
-	units := utf16.Encode([]rune("\ufeff" + taskXML(bin, account.Uid)))
-	data := make([]byte, 2*len(units))
-	for i, u := range units {
-		binary.LittleEndian.PutUint16(data[2*i:], u)
 	}
 	dir, err := os.MkdirTemp("", "uclip-task-*")
 	if err != nil {
@@ -249,29 +274,36 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "task.xml")
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := os.WriteFile(path, utf16File(taskXML(bin, account.Uid)), 0600); err != nil {
 		return err
 	}
 	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", path, "/F"); err != nil {
 		return err
 	}
-	// Restart a running service so it uses this executable.
 	if err := stopService(); err != nil {
 		return err
 	}
-	if _, err := schtasks("/Run", "/TN", taskName()); err != nil {
+	if err := startService(ctx, cfg.Port); err != nil {
 		return err
 	}
 	warnSharedPairing()
 	logs := `Logs    Get-Content -Wait "` + logPath() + `"`
-	if !hasPhone {
+	if !useIPhone {
 		setupComplete("Desktop sync starts automatically at login.", "Status  uclip status", logs)
 		return nil
 	}
-	return phoneSetupComplete(cfg, useIPhone, useAndroid, wifi, reuse, logs)
+	return phoneSetupComplete(cfg, true, false, wifi, reuse, logs)
 }
 
-// Leave other installations and a stopped service alone.
+func utf16File(text string) []byte {
+	units := utf16.Encode([]rune("\ufeff" + text))
+	data := make([]byte, 2*len(units))
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(data[2*i:], u)
+	}
+	return data
+}
+
 func restartUpgradedServices(bin string) error {
 	if !serviceRunning() {
 		return nil
@@ -280,37 +312,25 @@ func restartUpgradedServices(bin string) error {
 	if err != nil {
 		return fmt.Errorf("read the UClip task: %w", err)
 	}
-	// Paths are case-insensitive.
-	if !strings.Contains(strings.ToLower(html.UnescapeString(task)), strings.ToLower(taskArgs(bin))) {
+	if !bytes.Contains(task, []byte(installID(bin))) {
 		return nil
+	}
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		return err
 	}
 	if err := stopService(); err != nil {
 		return err
 	}
-	_, err = schtasks("/Run", "/TN", taskName())
-	return err
+	return startService(context.Background(), cfg.Port)
 }
 
-// schtasks prints in the console code page, which can differ from UTF-8.
-// Without a console it uses the ANSI code page, so the output decodes the
-// same way however uclip was started.
-func queryTask() (string, error) {
+func queryTask() ([]byte, error) {
 	cmd := exec.Command("schtasks", "/Query", "/TN", taskName(), "/XML")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 	out, err := cmd.Output()
 	if exit, ok := err.(*exec.ExitError); ok {
-		return "", errors.New(strings.TrimSpace(string(exit.Stderr)))
+		return nil, errors.New(strings.TrimSpace(string(exit.Stderr)))
 	}
-	if err != nil || len(out) == 0 {
-		return "", err
-	}
-	n, err := windows.MultiByteToWideChar(windows.GetACP(), 0, &out[0], int32(len(out)), nil, 0)
-	if err != nil {
-		return "", err
-	}
-	units := make([]uint16, n)
-	if _, err := windows.MultiByteToWideChar(windows.GetACP(), 0, &out[0], int32(len(out)), &units[0], n); err != nil {
-		return "", err
-	}
-	return string(utf16.Decode(units)), nil
+	return out, err
 }
