@@ -308,7 +308,8 @@ func startService(ctx context.Context, cfg *config.Config) error {
 		if err != nil {
 			return err
 		}
-		if running && daemonHealth(ctx, address).DeviceID == cfg.DeviceID {
+		launched := runs > 0 && runErr == nil
+		if (running || launched) && daemonHealth(ctx, address).DeviceID == cfg.DeviceID {
 			return nil
 		}
 		if started && !running {
