@@ -581,7 +581,11 @@ func TestUpgradeKeepsUClipStoppedDuringTheTaskLookup(t *testing.T) {
 	runs := filepath.Join(t.TempDir(), "runs")
 	t.Setenv("UCLIP_TEST_STOP_EVENT", windows.UTF16PtrToString(stopEvent))
 	fakeSchtasks(t, `@if "%1"=="/Run" (echo run>>"`+runs+`"& exit /b 0)`+"\r\n"+
+		`@if "%2"=="/FO" exit /b 1`+"\r\n"+
+		`@if defined UCLIP_STOPPING exit /b 1`+"\r\n"+
+		`@set UCLIP_STOPPING=1`+"\r\n"+
 		`@"`+helper+`" -test.run=TestHelperStopsUClip >nul`+"\r\n"+
+		`@if errorlevel 1 exit /b 1`+"\r\n"+
 		`@type "`+task+`"`+"\r\n")
 	if err := restartUpgradedServices(bin); err != nil {
 		t.Fatal(err)
@@ -629,7 +633,9 @@ func stopDuringRestart(t *testing.T, restart func() error) {
 	}
 	healthy.Store(true)
 	stopperStarted := make(chan error, 1)
+	replacementStopped := make(chan bool, 1)
 	go func() {
+		defer close(replacementStopped)
 		windows.WaitForSingleObject(h, 10_000)
 		err := stopper.Start()
 		stopperStarted <- err
@@ -641,11 +647,18 @@ func stopDuringRestart(t *testing.T, restart func() error) {
 		windows.CloseHandle(h)
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 			if _, err := os.Stat(runs); err == nil {
-				restarted, _ := windows.CreateEvent(nil, 0, 0, stopEvent)
+				restarted, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+				if err != nil {
+					if restarted != 0 {
+						windows.CloseHandle(restarted)
+					}
+					return
+				}
 				healthy.Store(true)
-				windows.WaitForSingleObject(restarted, 10_000)
+				event, err := windows.WaitForSingleObject(restarted, 10_000)
 				healthy.Store(false)
 				windows.CloseHandle(restarted)
+				replacementStopped <- err == nil && event == windows.WAIT_OBJECT_0
 				return
 			}
 		}
@@ -658,6 +671,9 @@ func stopDuringRestart(t *testing.T, restart func() error) {
 	}
 	if err := stopper.Wait(); err != nil {
 		t.Fatalf("uclip stop failed: %v", err)
+	}
+	if !<-replacementStopped {
+		t.Fatal("the restarted service did not receive a stop signal")
 	}
 	if running, err := serviceRunning(); err != nil || running {
 		t.Fatalf("uclip stop succeeded, but UClip is running: %v, %v", running, err)
@@ -809,5 +825,39 @@ func TestStartReadsTheTaskEnvironmentOnlyFromTheServiceArguments(t *testing.T) {
 				t.Fatalf("uclip start checks %s, want %s", path, want)
 			}
 		})
+	}
+}
+
+func TestServiceLogPreservesMessagesWhenRotationFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "uclip.log")
+	if err := os.WriteFile(path, []byte("previous\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "uclip.old.log"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	log, err := openServiceLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = log.WriteString("current\n")
+	if closeErr := log.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "previous\ncurrent\n" {
+		t.Fatalf("log after failed rotation: %q, %v", data, err)
+	}
+}
+
+func TestStatusCommandUsesTheServicePort(t *testing.T) {
+	if got := statusCommand(9090); got != "uclip status --port 9090" {
+		t.Fatalf("custom port status command: %q", got)
+	}
+	if got := statusCommand(config.DefaultPort); got != "uclip status" {
+		t.Fatalf("default status command: %q", got)
 	}
 }

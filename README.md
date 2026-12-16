@@ -25,7 +25,16 @@ UClip requires Go 1.26 or newer. Install the prerequisites for your platform fir
 
 Using Ubuntu or Fedora? See the [Ubuntu and Fedora guide](docs/ubuntu-fedora.md) for `apt`/`dnf` prerequisites, Go toolchain setup, Android udev rules, GNOME/Wayland notes, and firewall configuration.
 
-Install UClip and add Go's default binary directory to your `PATH`. Add the export to your Bash or Zsh configuration for future terminals.
+In PowerShell, install UClip and add Go's binary directory to the current session.
+
+```powershell
+go install github.com/narasaka/universal-clipboard/cmd/uclip@latest
+$bin = go env GOBIN
+if (-not $bin) { $bin = Join-Path ((go env GOPATH).Split(';')[0]) 'bin' }
+$env:Path = "$bin;$env:Path"
+```
+
+In Bash or Zsh, install UClip and add Go's default binary directory to your `PATH`. Add the export to your shell configuration for future terminals.
 
 ```bash
 go install github.com/narasaka/universal-clipboard/cmd/uclip@latest
@@ -94,6 +103,8 @@ uclip status
 ```
 
 Setup installs and starts a systemd user service on Linux, a LaunchAgent on macOS, or a scheduled task on Windows. Either phone setup above includes desktop sync.
+
+On Windows, if setup stops after registering the login task, run `uclip stop` and repeat `uclip setup` from the intended installation and profile. If an interrupted upgrade leaves `uclip.exe` missing, repeat the PowerShell install above and run `uclip setup` again. This works even when the old executable is unavailable.
 
 On Linux, run initial setup in your desktop session. For updates, run `uclip upgrade`. UClip automatically updates older desktop services that saved display settings at login. Your configuration and phone pairings stay in place. See [Linux upgrade details](docs/ubuntu-fedora.md#session-startup) if the old updater asks you to run setup again.
 

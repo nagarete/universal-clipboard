@@ -268,12 +268,15 @@ func handleOccupiedPort(ctx context.Context, addr *net.TCPAddr, deviceID string,
 	if hasFlags {
 		fmt.Println("  The running daemon's settings are unchanged.")
 	}
-	status := "uclip status"
-	if addr.Port != config.DefaultPort {
-		status += fmt.Sprintf(" --port %d", addr.Port)
-	}
-	fmt.Println("  Check sync with", status)
+	fmt.Println("  Check sync with", statusCommand(addr.Port))
 	return nil
+}
+
+func statusCommand(port int) string {
+	if port != config.DefaultPort {
+		return fmt.Sprintf("uclip status --port %d", port)
+	}
+	return "uclip status"
 }
 
 func daemonHealth(ctx context.Context, address string) protocol.PeerHealth {
