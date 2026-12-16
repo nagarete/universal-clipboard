@@ -30,7 +30,8 @@ type setupAPIDevice struct {
 
 func TestInterfaceNodesMatchSetupAPI(t *testing.T) {
 	devices := presentDevicesFromSetupAPI(t)
-	checked, compatibleIDsCompared := 0, false
+	var checked, parents int
+	var compatibleIDsCompared bool
 	for _, want := range devices {
 		for _, class := range commonInterfaceClasses {
 			paths, err := windows.CM_Get_Device_Interface_List(want.node.instanceID, &class, windows.CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
@@ -47,6 +48,7 @@ func TestInterfaceNodesMatchSetupAPI(t *testing.T) {
 				compatibleIDsCompared = compatibleIDsCompared || len(want.node.compatibleIDs) > 0
 				comparePNPNode(t, checked, "device", iface, want.node)
 				if wantParent, ok := devices[strings.ToUpper(want.parentID)]; ok {
+					parents++
 					compatibleIDsCompared = compatibleIDsCompared || len(wantParent.node.compatibleIDs) > 0
 					comparePNPNode(t, checked, "parent", parent, wantParent.node)
 				} else if want.parentID != "" && !strings.EqualFold(parent.instanceID, want.parentID) {
@@ -55,6 +57,7 @@ func TestInterfaceNodesMatchSetupAPI(t *testing.T) {
 			}
 		}
 	}
+	t.Logf("checked %d interfaces and compared %d parent nodes", checked, parents)
 	if checked == 0 {
 		t.Skip("no present device interface of a common class")
 	}
@@ -76,7 +79,7 @@ func presentDevicesFromSetupAPI(t *testing.T) map[string]setupAPIDevice {
 			break
 		}
 		if err != nil {
-			continue
+			t.Fatal(err)
 		}
 		id, err := set.DeviceInstanceID(data)
 		if err != nil {
