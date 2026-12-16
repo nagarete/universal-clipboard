@@ -234,9 +234,11 @@ func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 }
 
 func runSetup(ctx context.Context, c *cli.Command) error {
-	useIPhone, wifi, reuse := c.Bool("iphone"), c.Bool("wifi"), c.Bool("reuse")
-	if c.NArg() != 0 || (!useIPhone && (wifi || reuse)) {
-		return fmt.Errorf("usage: uclip setup [--iphone] [--wifi] [--reuse]")
+	useIPhone, useAndroid := c.Bool("iphone"), c.Bool("android")
+	wifi, reuse := c.Bool("wifi"), c.Bool("reuse")
+	hasPhone := useIPhone || useAndroid
+	if c.NArg() != 0 || (useIPhone && useAndroid) || (!hasPhone && (wifi || reuse)) {
+		return fmt.Errorf("usage: uclip setup [--iphone | --android] [--wifi] [--reuse]")
 	}
 	bin, err := os.Executable()
 	if err != nil {
@@ -264,6 +266,11 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 			return err
 		}
 	}
+	if useAndroid {
+		if err := setupAndroid(ctx, wifi, reuse); err != nil {
+			return err
+		}
+	}
 	account, err := user.Current()
 	if err != nil {
 		return err
@@ -288,11 +295,11 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	}
 	warnSharedPairing()
 	logs := `Logs    Get-Content -Wait "` + logPath() + `"`
-	if !useIPhone {
+	if !hasPhone {
 		setupComplete("Desktop sync starts automatically at login.", "Status  uclip status", logs)
 		return nil
 	}
-	return phoneSetupComplete(cfg, true, false, wifi, reuse, logs)
+	return phoneSetupComplete(cfg, useIPhone, useAndroid, wifi, reuse, logs)
 }
 
 func utf16File(text string) []byte {
