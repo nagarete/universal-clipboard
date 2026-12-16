@@ -5,6 +5,7 @@ package clipboard
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -57,6 +58,18 @@ func copyFromAnotherApp(t *testing.T, text string, formats map[string][]byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func setData(format uintptr, data []byte) error {
+	h, err := globalCopy(data)
+	if err != nil {
+		return err
+	}
+	if err := setHandle(format, h); err != nil {
+		procGlobalFree.Call(h)
+		return err
+	}
+	return nil
 }
 
 func readText(t *testing.T, b *windowsBackend) string {
@@ -206,5 +219,36 @@ func TestWindowsWriteDoesNotLeakClipboardOwnerWindows(t *testing.T) {
 	}
 	if got := readText(t, b); got != "write 19" {
 		t.Fatalf("read %q", got)
+	}
+}
+
+func TestWindowsClipboardWaitReportsCancellation(t *testing.T) {
+	held := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- withOwnedClipboard(context.Background(), func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-done:
+		t.Fatalf("hold clipboard: %v", err)
+	}
+	defer func() {
+		close(release)
+		<-done
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	err := withClipboard(ctx, func() error {
+		t.Error("opened a clipboard another thread holds")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
 	}
 }
