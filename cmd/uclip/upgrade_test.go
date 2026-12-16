@@ -75,13 +75,13 @@ func TestServiceExecutableSymlink(t *testing.T) {
 func TestReplaceRunningExecutableKeepsUserFiles(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "uclip.exe")
-	userFiles := []string{"uclip.exe.2026.old", "UCLIP.EXE.77.OLD", ".uclip-old-notes/uclip.txt"}
+	userFiles := []string{"uclip.exe.2026.old", "UCLIP.EXE.77.OLD", ".uclip-old-notes/uclip.txt", ".uclip-old-backup/uclip.exe"}
 	userDirs := []string{"uclip.exe.4120.old", ".uclip-old-empty"}
 	for _, name := range userFiles {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), nil, 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("user"), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -114,7 +114,7 @@ func TestReplaceRunningExecutableKeepsUserFiles(t *testing.T) {
 	var old []string
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if data, err := os.ReadFile(filepath.Join(dir, e.Name(), "uclip.exe")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(dir, e.Name(), "uclip.exe")); err == nil && string(data) != "user" {
 			old = append(old, string(data))
 		}
 	}

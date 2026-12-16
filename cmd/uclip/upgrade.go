@@ -5,6 +5,7 @@ import (
 	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,6 +119,7 @@ func upgrade(ctx context.Context, bin, current string, check bool) error {
 }
 
 const oldCopyPrefix = ".uclip-old-"
+const completedUpgradeMarker = ".uclip-upgrade-completed"
 
 func replaceRunningExecutable(candidate, bin string) error {
 	removeOldCopies(bin)
@@ -137,6 +139,7 @@ func replaceRunningExecutable(candidate, bin string) error {
 		os.Remove(stage)
 		return err
 	}
+	os.WriteFile(filepath.Join(stage, completedUpgradeMarker), nil, 0644)
 	return nil
 }
 
@@ -148,7 +151,14 @@ func removeOldCopies(bin string) {
 			continue
 		}
 		stage := filepath.Join(dir, e.Name())
-		if os.Remove(filepath.Join(stage, name)) == nil {
+		marker := filepath.Join(stage, completedUpgradeMarker)
+		if info, err := os.Lstat(marker); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(stage, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if os.Remove(marker) == nil {
 			os.Remove(stage)
 		}
 	}
