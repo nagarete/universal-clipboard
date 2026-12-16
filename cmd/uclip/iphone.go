@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -34,6 +35,9 @@ func legacyIPhoneUnit() string {
 }
 
 func hasLegacyIPhoneUnit() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
 	_, err := os.Lstat(legacyIPhoneUnit())
 	return !errors.Is(err, os.ErrNotExist)
 }
