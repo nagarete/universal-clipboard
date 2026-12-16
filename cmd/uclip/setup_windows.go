@@ -17,6 +17,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -341,6 +342,28 @@ func useServiceEnv() (func() error, error) {
 	}, nil
 }
 
+func lockService() (func(), error) {
+	runtime.LockOSThread()
+	h, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(windows.UTF16PtrToString(stopEvent)+".control"))
+	if h != 0 {
+		switch event, waitErr := windows.WaitForSingleObject(h, 30_000); event {
+		case windows.WAIT_OBJECT_0, windows.WAIT_ABANDONED:
+			return func() {
+				windows.ReleaseMutex(h)
+				windows.CloseHandle(h)
+				runtime.UnlockOSThread()
+			}, nil
+		case uint32(windows.WAIT_TIMEOUT):
+			err = errors.New("another uclip command is still stopping or restarting UClip. Try again")
+		default:
+			err = waitErr
+		}
+		windows.CloseHandle(h)
+	}
+	runtime.UnlockOSThread()
+	return nil, fmt.Errorf("wait for other uclip commands: %w", err)
+}
+
 var errRunningElsewhere = errors.New("UClip is running in the foreground or another Windows session. Stop uclip up with Ctrl+C or run uclip stop from the desktop session")
 
 func checkForeground(ctx context.Context, port int) error {
@@ -403,6 +426,11 @@ func restartService(start bool) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockService()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	stopped, err := stopService()
 	if err != nil {
 		return err
@@ -415,6 +443,11 @@ func restartService(start bool) error {
 
 func manageService(action string) error {
 	if action == "stop" {
+		unlock, err := lockService()
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		stopped, err := stopService()
 		if err != nil || stopped {
 			return err
@@ -608,6 +641,11 @@ func restartUpgradedServices(bin string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockService()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	stopped, err := stopService()
 	if err != nil || !stopped {
 		return err
