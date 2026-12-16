@@ -343,3 +343,87 @@ func TestLogStaysInTheUserCacheWithoutLocalAppData(t *testing.T) {
 		t.Fatalf("service logs to %s, relative to its working directory", path)
 	}
 }
+
+func TestStartIgnoresTheShellConfigForAnOldTask(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "shell config"))
+	if err := useTaskEnv([]byte(taskXML(`C:\uclip.exe`, "S-1-5-21-1", nil))); err != nil {
+		t.Fatal(err)
+	}
+	if path, want := config.DefaultPath(), filepath.Join(home, ".config", "uclip", "config.json"); path != want {
+		t.Fatalf("uclip start checks %s, want %s", path, want)
+	}
+}
+
+func serviceInOtherSession(t *testing.T, bin, deviceID string) string {
+	t.Helper()
+	useTestService(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(protocol.PeerHealth{Version: "test", DeviceID: "service"})
+	}))
+	t.Cleanup(server.Close)
+	dir := filepath.Join(t.TempDir(), "service config")
+	path := filepath.Join(dir, "uclip", "config.json")
+	if deviceID != "" {
+		port := server.Listener.Addr().(*net.TCPAddr).Port
+		if err := config.Save(path, &config.Config{DeviceID: deviceID, Port: port}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := filepath.Join(t.TempDir(), "task.xml")
+	if err := os.WriteFile(task, []byte(taskXML(bin, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fakeSchtasks(t, `@type "`+task+`"`+"\r\n")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "shell config"))
+	return path
+}
+
+func TestStopAndUpgradeReportUClipInAnotherSession(t *testing.T) {
+	bin := `C:\uclip.exe`
+	serviceInOtherSession(t, bin, "service")
+	if err := manageService("stop"); err == nil || !strings.Contains(err.Error(), "another Windows session") {
+		t.Errorf("stop returned %v while UClip runs in another session", err)
+	}
+	if err := restartUpgradedServices(bin); err == nil || !strings.Contains(err.Error(), "another Windows session") {
+		t.Errorf("upgrade returned %v while UClip runs in another session", err)
+	}
+}
+
+func TestStopAndUpgradeLeaveOtherUClipSetupsAlone(t *testing.T) {
+	t.Run("another installation", func(t *testing.T) {
+		serviceInOtherSession(t, `C:\other\uclip.exe`, "service")
+		if err := restartUpgradedServices(`C:\uclip.exe`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("another device", func(t *testing.T) {
+		serviceInOtherSession(t, `C:\uclip.exe`, "other")
+		if err := manageService("stop"); err != nil {
+			t.Fatal(err)
+		}
+		if err := restartUpgradedServices(`C:\uclip.exe`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("missing config", func(t *testing.T) {
+		path := serviceInOtherSession(t, `C:\uclip.exe`, "")
+		if err := manageService("stop"); err != nil {
+			t.Fatal(err)
+		}
+		if err := restartUpgradedServices(`C:\uclip.exe`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("checking UClip created %s: %v", path, err)
+		}
+	})
+	t.Run("no task scheduler", func(t *testing.T) {
+		useTestService(t)
+		fakeSchtasks(t, "@exit /b 1\r\n")
+		if err := restartUpgradedServices(`C:\uclip.exe`); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

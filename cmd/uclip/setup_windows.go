@@ -117,11 +117,27 @@ func applyTaskEnv(encoded []string) error {
 }
 
 func useTaskEnv(task []byte) error {
+	os.Unsetenv("XDG_CONFIG_HOME")
 	var encoded []string
 	for _, match := range taskEnvArg.FindAllSubmatch(task, -1) {
 		encoded = append(encoded, string(match[1]))
 	}
 	return applyTaskEnv(encoded)
+}
+
+func taskServiceRunning(task []byte) bool {
+	if useTaskEnv(task) != nil {
+		return false
+	}
+	path := config.DefaultPath()
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return false
+	}
+	return daemonHealth(context.Background(), fmt.Sprintf("127.0.0.1:%d", cfg.Port)).DeviceID == cfg.DeviceID
 }
 
 func loadServiceConfig() (*config.Config, error) {
@@ -293,8 +309,14 @@ func manageService(action string) error {
 		if err != nil || stopped {
 			return err
 		}
-		_, err = registeredTask()
-		return err
+		task, err := registeredTask()
+		if err != nil {
+			return err
+		}
+		if taskServiceRunning(task) {
+			return errors.New("UClip is still running in another Windows session. Run uclip stop from the desktop session")
+		}
+		return nil
 	}
 	task, err := registeredTask()
 	if err != nil {
@@ -434,8 +456,15 @@ func utf16File(text string) []byte {
 
 func restartUpgradedServices(bin string) error {
 	running, err := serviceRunning()
-	if err != nil || !running {
+	if err != nil {
 		return err
+	}
+	if !running {
+		task, err := queryTask(taskName())
+		if err == nil && bytes.Contains(task, []byte(installID(bin))) && taskServiceRunning(task) {
+			return errors.New("UClip is still running the previous version in another Windows session. Run uclip stop and uclip start from the desktop session")
+		}
+		return nil
 	}
 	task, err := registeredTask()
 	if errors.Is(err, errNoService) {
