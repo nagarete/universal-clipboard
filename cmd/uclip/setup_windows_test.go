@@ -154,7 +154,7 @@ func TestSetupKeepsTheAdbServerOfTheSameProfile(t *testing.T) {
 	}
 	setup := func(previousTask string, pairedAndroid bool) (string, []string) {
 		t.Helper()
-		env, err := setupEnv([]byte(previousTask), pairedAndroid)
+		env, err := setupEnv(func() ([]byte, error) { return []byte(previousTask), nil }, pairedAndroid)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,6 +187,31 @@ func TestSetupKeepsTheAdbServerOfTheSameProfile(t *testing.T) {
 	usePairedProfile()
 	if _, adbServer := setup(task, false); len(adbServer) != 0 {
 		t.Fatalf("setup for another profile uses %q from the previous task", adbServer)
+	}
+}
+
+func TestSetupStopsWhenItCannotReadTheAdbServerOfTheTask(t *testing.T) {
+	useTestService(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, key := range append([]string{"TS_SOCKET"}, androidEnvKeys...) {
+		t.Setenv(key, "")
+	}
+	if err := installFile(androidPairingPath(), []byte(`{"serial":"R5CT0000000"}`)); err != nil {
+		t.Fatal(err)
+	}
+	listing := func(name string) string {
+		return `@if "%2"=="/FO" (echo "\` + name + `","N/A","Ready"& exit /b 0)` + "\r\n"
+	}
+	fakeSchtasks(t, listing(taskName())+"@echo ERROR: Access is denied.>&2\r\n@exit /b 1\r\n")
+	if env, err := setupEnv(setupTask, false); err == nil || !strings.Contains(err.Error(), "Access is denied") {
+		t.Fatalf("setup dropped the adb server of a task it could not read and kept %q (%v)", env, err)
+	}
+	if env, err := setupEnv(setupTask, true); err != nil || len(env) != 1 {
+		t.Fatalf("pairing Android again keeps %q (%v)", env, err)
+	}
+	fakeSchtasks(t, listing(taskName()+"-other")+"@exit /b 1\r\n")
+	if env, err := setupEnv(setupTask, false); err != nil || len(env) != 1 {
+		t.Fatalf("setup without a task keeps %q (%v)", env, err)
 	}
 }
 

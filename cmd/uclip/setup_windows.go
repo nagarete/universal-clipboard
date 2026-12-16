@@ -91,7 +91,7 @@ func taskArgs(bin string, env []string) string {
 	return args
 }
 
-func setupEnv(previousTask []byte, pairedAndroid bool) ([]string, error) {
+func setupEnv(previousTask func() ([]byte, error), pairedAndroid bool) ([]string, error) {
 	configHome, err := filepath.Abs(filepath.Dir(filepath.Dir(config.DefaultPath())))
 	if err != nil {
 		return nil, fmt.Errorf("resolve the UClip config folder: %w", err)
@@ -102,7 +102,11 @@ func setupEnv(previousTask []byte, pairedAndroid bool) ([]string, error) {
 	}
 	adbServer := shellEnv(androidEnvKeys)
 	if len(adbServer) == 0 && !pairedAndroid {
-		adbServer = previousAdbServer(previousTask, configHome)
+		task, err := previousTask()
+		if err != nil && !errors.Is(err, errNoService) {
+			return nil, err
+		}
+		adbServer = previousAdbServer(task, configHome)
 	}
 	return append(env, adbServer...), nil
 }
@@ -233,6 +237,14 @@ func schtasks(args ...string) ([]byte, error) {
 }
 
 func registeredTask() ([]byte, error) {
+	return readTask("Run uclip setup to repair it")
+}
+
+func setupTask() ([]byte, error) {
+	return readTask("Its adb server settings cannot be kept. Set the adb server variables and run uclip setup again, or run uclip setup --android to pair again")
+}
+
+func readTask(repair string) ([]byte, error) {
 	name := taskName()
 	task, err := queryTask(name)
 	if err == nil {
@@ -245,7 +257,7 @@ func registeredTask() ([]byte, error) {
 	if !listed {
 		return nil, errNoService
 	}
-	return nil, fmt.Errorf("read the UClip task: %w. Run uclip setup to repair it", err)
+	return nil, fmt.Errorf("read the UClip task: %w. %s", err, repair)
 }
 
 func taskListed(name string) (bool, error) {
@@ -517,8 +529,7 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 			return err
 		}
 	}
-	previousTask, _ := queryTask(taskName())
-	env, err := setupEnv(previousTask, useAndroid && !reuse)
+	env, err := setupEnv(setupTask, useAndroid && !reuse)
 	if err != nil {
 		return err
 	}
