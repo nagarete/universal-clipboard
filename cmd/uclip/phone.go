@@ -22,12 +22,16 @@ import (
 )
 
 func phoneSetupFlags() []cli.Flag {
-	return []cli.Flag{
-		&cli.BoolFlag{Name: "iphone", Usage: "also set up iPhone sync (requires an unlocked iPhone via USB)"},
-		&cli.BoolFlag{Name: "android", Usage: "also set up Android sync (connect by USB with USB debugging enabled)"},
-		&cli.BoolFlag{Name: "wifi", Usage: "allow Wi-Fi as well as USB with --iphone or --android"},
-		&cli.BoolFlag{Name: "reuse", Usage: "update --iphone or --android using the saved pairing without connecting a phone"},
+	flags := []cli.Flag{&cli.BoolFlag{Name: "iphone", Usage: "also set up iPhone sync (requires an unlocked iPhone via USB)"}}
+	phones := "--iphone"
+	if androidSync {
+		flags = append(flags, &cli.BoolFlag{Name: "android", Usage: "also set up Android sync (connect by USB with USB debugging enabled)"})
+		phones = "--iphone or --android"
 	}
+	return append(flags,
+		&cli.BoolFlag{Name: "wifi", Usage: "allow Wi-Fi as well as USB with " + phones},
+		&cli.BoolFlag{Name: "reuse", Usage: "update " + phones + " using the saved pairing without connecting a phone"},
+	)
 }
 
 func phoneSetupComplete(cfg *config.Config, useIPhone, useAndroid, wifi, reuse bool, logs string) error {
