@@ -51,8 +51,9 @@ func CacheDir() string {
 		return filepath.Join(home, "Library", "Caches", "uclip", "received")
 	}
 	if runtime.GOOS == "windows" {
-		local, _ := os.UserCacheDir()
-		return filepath.Join(local, "uclip", "received")
+		if local, err := os.UserCacheDir(); err == nil {
+			return filepath.Join(local, "uclip", "received")
+		}
 	}
 	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
 		return filepath.Join(xdg, "uclip", "received")

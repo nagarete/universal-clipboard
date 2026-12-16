@@ -7,9 +7,6 @@ import (
 	"io"
 )
 
-// usbConn frames ADB over the bulk endpoints. Each platform provides bulk,
-// which returns errTimeout when a transfer times out.
-
 func (c *usbConn) drain() error {
 	buf := make([]byte, maxBulk)
 	for range 32 {
@@ -25,8 +22,6 @@ func (c *usbConn) drain() error {
 }
 
 func (c *usbConn) transfer(endpoint uint32, data []byte) (int, error) {
-	// Stay within the daemon's three-second cancellation budget, but
-	// allow a multi-packet transfer longer than an idle header poll.
 	timeout := uint32(1000)
 	if len(data) > c.packetSize {
 		timeout = 2500
@@ -34,8 +29,6 @@ func (c *usbConn) transfer(endpoint uint32, data []byte) (int, error) {
 	return c.bulk(endpoint, data, timeout)
 }
 
-// Keep individual USB operations within 16 KiB, a multiple of the
-// bulk endpoint packet size. The ADB frame can span several operations.
 const maxBulk = 16 << 10
 
 func (c *usbConn) Read(b []byte) (int, error) {
@@ -47,8 +40,6 @@ func (c *usbConn) Read(b []byte) (int, error) {
 		default:
 		}
 		n, err := c.transfer(c.in, b)
-		// A timeout after multiple packets may have consumed part of
-		// the payload. Reconnect instead of retrying a misaligned read.
 		if err == errTimeout && len(b) <= c.packetSize || err == nil && n == 0 {
 			continue
 		}
@@ -70,7 +61,6 @@ func (c *usbConn) Write(b []byte) (int, error) {
 		}
 		b = b[n:]
 	}
-	// A zero-length packet ends the complete transfer, never an inner chunk.
 	if total > 0 && total%c.packetSize == 0 {
 		_, err := c.transfer(c.out, nil)
 		return total, err

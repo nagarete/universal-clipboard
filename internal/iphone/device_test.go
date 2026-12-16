@@ -42,7 +42,6 @@ func TestUSBSelection(t *testing.T) {
 func TestTrustedUSBSetup(t *testing.T) {
 	// Serve a paired usbmuxd device and its lockdown requests over a private socket.
 	path := filepath.Join(t.TempDir(), "mux")
-	// A Windows path contains a colon, which would otherwise mean TCP.
 	t.Setenv("USBMUXD_SOCKET_ADDRESS", "unix://"+path)
 	listener, err := net.Listen("unix", path)
 	if err != nil {
@@ -254,5 +253,16 @@ func TestStalledMuxFallsBackToSavedPair(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("ReadPair did not respect context")
+	}
+}
+
+func TestWaitTimeoutNamesMuxError(t *testing.T) {
+	t.Setenv("USBMUXD_SOCKET_ADDRESS", "tcp://127.0.0.1:not-a-port")
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err := waitUSB(ctx, "")
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		t.Fatalf("got %v, want the usbmuxd dial error", err)
 	}
 }

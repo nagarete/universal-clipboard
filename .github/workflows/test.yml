@@ -24,8 +24,9 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      # The race detector needs cgo, which this runner does not set up.
       - run: go test ./...
+        env:
+          UCLIP_TEST_DISPOSABLE_CLIPBOARD: "1"
   android-helper:
     runs-on: ubuntu-latest
     steps:

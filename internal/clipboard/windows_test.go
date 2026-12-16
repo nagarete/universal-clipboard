@@ -5,6 +5,7 @@ package clipboard
 import (
 	"context"
 	"encoding/binary"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,19 +16,17 @@ import (
 	"github.com/narasaka/universal-clipboard/internal/protocol"
 )
 
-// These tests use the real clipboard and restore its text afterwards.
-func keepClipboard(t *testing.T) *windowsBackend {
+const disposableClipboardEnv = "UCLIP_TEST_DISPOSABLE_CLIPBOARD"
+
+func disposableClipboard(t *testing.T) *windowsBackend {
 	t.Helper()
+	if os.Getenv(disposableClipboardEnv) != "1" {
+		t.Skipf("overwrites the Windows clipboard; set %s=1 only where the clipboard is disposable", disposableClipboardEnv)
+	}
 	b, err := New(Options{PollInterval: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved, _ := b.Read(context.Background())
-	t.Cleanup(func() {
-		if saved != nil {
-			b.Write(context.Background(), saved)
-		}
-	})
 	return b.(*windowsBackend)
 }
 
@@ -40,16 +39,15 @@ func utf16Bytes(s string) []byte {
 	return data
 }
 
-// copyAs sets the clipboard the way another application would.
-func copyAs(t *testing.T, text string, formats map[uintptr][]byte) {
+func copyFromAnotherApp(t *testing.T, text string, formats map[string][]byte) {
 	t.Helper()
 	err := withClipboard(context.Background(), func() error {
 		procEmptyClipboard.Call()
 		if err := setData(cfUnicodeText, utf16Bytes(text)); err != nil {
 			return err
 		}
-		for format, data := range formats {
-			if err := setData(format, data); err != nil {
+		for name, data := range formats {
+			if err := setData(registerFormat(name), data); err != nil {
 				return err
 			}
 		}
@@ -60,8 +58,17 @@ func copyAs(t *testing.T, text string, formats map[uintptr][]byte) {
 	}
 }
 
+func readText(t *testing.T, b *windowsBackend) string {
+	t.Helper()
+	item, err := b.Read(context.Background())
+	if err != nil || item == nil {
+		t.Fatalf("read: %v %v", item, err)
+	}
+	return string(item.Data)
+}
+
 func TestWindowsTextUsesCRLF(t *testing.T) {
-	b := keepClipboard(t)
+	b := disposableClipboard(t)
 	ctx := context.Background()
 	want := "line one\nüñí 😀\r\nline three"
 	if err := b.Write(ctx, &protocol.ClipboardItem{Kind: protocol.KindText, Data: []byte(want)}); err != nil {
@@ -72,7 +79,6 @@ func TestWindowsTextUsesCRLF(t *testing.T) {
 		raw, _ = getData(cfUnicodeText, 1<<20)
 		return nil
 	})
-	// The allocation can be padded past the terminator.
 	units := make([]uint16, len(raw)/2)
 	for i := range units {
 		units[i] = binary.LittleEndian.Uint16(raw[2*i:])
@@ -80,30 +86,29 @@ func TestWindowsTextUsesCRLF(t *testing.T) {
 	if got := windows.UTF16ToString(units); got != "line one\r\nüñí 😀\r\nline three" {
 		t.Fatalf("clipboard has %q, want CRLF line breaks", got)
 	}
-	item, err := b.Read(ctx)
-	if err != nil || item == nil {
-		t.Fatalf("read: %v %v", item, err)
-	}
-	if got := string(item.Data); got != strings.ReplaceAll(want, "\r\n", "\n") {
+	if got := readText(t, b); got != strings.ReplaceAll(want, "\r\n", "\n") {
 		t.Fatalf("read %q", got)
 	}
 }
 
 func TestWindowsSkipsPrivateText(t *testing.T) {
-	b := keepClipboard(t)
-	ctx := context.Background()
+	b := disposableClipboard(t)
 	for name, tc := range map[string]struct {
-		formats map[uintptr][]byte
+		formats map[string][]byte
 		synced  bool
 	}{
-		"exclude":     {map[uintptr][]byte{excludeFormat(): {0}}, false},
-		"no cloud":    {map[uintptr][]byte{cloudFormat(): {0, 0, 0, 0}}, false},
-		"cloud":       {map[uintptr][]byte{cloudFormat(): {1, 0, 0, 0}}, true},
-		"padded":      {map[uintptr][]byte{cloudFormat(): make([]byte, 128)}, false},
-		"public text": {nil, true},
+		"exclude":         {map[string][]byte{"ExcludeClipboardContentFromMonitorProcessing": {0}}, false},
+		"viewer ignore":   {map[string][]byte{"Clipboard Viewer Ignore": {0}}, false},
+		"no cloud":        {map[string][]byte{"CanUploadToCloudClipboard": {0, 0, 0, 0}}, false},
+		"cloud":           {map[string][]byte{"CanUploadToCloudClipboard": {1, 0, 0, 0}}, true},
+		"padded no cloud": {map[string][]byte{"CanUploadToCloudClipboard": make([]byte, 128)}, false},
+		"short cloud":     {map[string][]byte{"CanUploadToCloudClipboard": {1}}, false},
+		"no history":      {map[string][]byte{"CanIncludeInClipboardHistory": {0, 0, 0, 0}}, false},
+		"history":         {map[string][]byte{"CanIncludeInClipboardHistory": {1, 0, 0, 0}}, true},
+		"public text":     {nil, true},
 	} {
-		copyAs(t, "secret "+name, tc.formats)
-		item, err := b.Read(ctx)
+		copyFromAnotherApp(t, "secret "+name, tc.formats)
+		item, err := b.Read(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,8 +118,24 @@ func TestWindowsSkipsPrivateText(t *testing.T) {
 	}
 }
 
+func TestWindowsWriteKeepsClipboardWhenTextCannotRoundTrip(t *testing.T) {
+	b := disposableClipboard(t)
+	for name, data := range map[string]string{
+		"embedded NUL":  "before\x00after",
+		"invalid UTF-8": "bad \xff byte",
+	} {
+		copyFromAnotherApp(t, "copied before "+name, nil)
+		if err := b.Write(context.Background(), &protocol.ClipboardItem{Kind: protocol.KindText, Data: []byte(data)}); err == nil {
+			t.Errorf("%s: write succeeded", name)
+		}
+		if got := readText(t, b); got != "copied before "+name {
+			t.Errorf("%s: clipboard has %q", name, got)
+		}
+	}
+}
+
 func TestWindowsWatchSkipsOwnWrites(t *testing.T) {
-	b := keepClipboard(t)
+	b := disposableClipboard(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events, err := b.Watch(ctx)
@@ -129,7 +150,7 @@ func TestWindowsWatchSkipsOwnWrites(t *testing.T) {
 		t.Fatalf("own write came back as %+v", ev.Item)
 	case <-time.After(10 * b.opts.PollInterval):
 	}
-	copyAs(t, "copied on Windows", nil)
+	copyFromAnotherApp(t, "copied on Windows", nil)
 	select {
 	case ev := <-events:
 		if ev.Item == nil || string(ev.Item.Data) != "copied on Windows" {
@@ -140,9 +161,8 @@ func TestWindowsWatchSkipsOwnWrites(t *testing.T) {
 	}
 }
 
-// Another application can allocate more than its text needs.
-func TestWindowsReadsPaddedText(t *testing.T) {
-	b := keepClipboard(t)
+func TestWindowsReadsTextFromOversizedAllocation(t *testing.T) {
+	b := disposableClipboard(t)
 	err := withClipboard(context.Background(), func() error {
 		procEmptyClipboard.Call()
 		return setData(cfUnicodeText, append(utf16Bytes("padded"), make([]byte, 64)...))
@@ -150,8 +170,7 @@ func TestWindowsReadsPaddedText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item, err := b.Read(context.Background())
-	if err != nil || item == nil || string(item.Data) != "padded" {
-		t.Fatalf("read %v %v", item, err)
+	if got := readText(t, b); got != "padded" {
+		t.Fatalf("read %q", got)
 	}
 }

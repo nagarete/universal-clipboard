@@ -26,6 +26,8 @@ func addPlatformCommands(cmd *cli.Command) {
 	addPhoneCommands(cmd)
 }
 
+const sessionStartupURL = "https://github.com/narasaka/universal-clipboard/blob/main/docs/ubuntu-fedora.md#session-startup"
+
 func runSetup(ctx context.Context, c *cli.Command) error {
 	useIPhone, useAndroid := c.Bool("iphone"), c.Bool("android")
 	wifi, reuse, relay := c.Bool("wifi"), c.Bool("reuse"), c.String("relay")
@@ -92,33 +94,48 @@ WantedBy=default.target
 			return err
 		}
 	}
-	env := unitEnv("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "TS_SOCKET")
+	// Inherit the user manager's current display and runtime environment.
+	// Mutter creates a new XWayland authority file on every login.
+	env := unitEnv("XDG_CONFIG_HOME", "TS_SOCKET")
 	if _, err := loadAndroidPairing(); err == nil {
 		env += unitEnv("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")
 	}
-	unit := `[Unit]
-Description=UClip desktop clipboard sync
-After=graphical-session.target network-online.target
-PartOf=graphical-session.target
-
-[Service]
-ExecStart=:` + unitArg(bin) + ` up
-Restart=always
-RestartSec=2
-TimeoutStopSec=8
-` + env + `
-[Install]
-WantedBy=default.target
-`
-	if err := installUnit("uclip", unit, useIPhone); err != nil {
+	if err := installUnit("uclip", desktopUnit(bin, env), useIPhone); err != nil {
 		return err
 	}
 	warnSharedPairing()
+	// Xfce and standalone window managers can both leave this target
+	// inactive. Only the former necessarily runs XDG autostart entries.
+	if exec.CommandContext(ctx, "systemctl", "--user", "is-active", "--quiet", "graphical-session.target").Run() != nil {
+		fmt.Println("If your window manager skips XDG autostart, add UClip to your session startup. See", sessionStartupURL)
+	}
 	if !hasPhone {
-		setupComplete("Desktop sync starts automatically at login.", "Status  uclip status")
+		setupComplete("Desktop sync is running.", "Status  uclip status")
 		return nil
 	}
 	return phoneSetupComplete(cfg, useIPhone, useAndroid, wifi, reuse, "Logs    journalctl --user -u uclip -f")
+}
+
+func desktopUnit(bin, env string) string {
+	// default.target also starts for SSH and lingering users, before any
+	// display exists. Tie the service to the graphical login instead.
+	return `[Unit]
+Description=UClip desktop clipboard sync
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=30s
+StartLimitBurst=8
+
+[Service]
+Type=notify
+ExecStart=:` + unitArg(bin) + ` up
+Restart=always
+RestartSec=3
+TimeoutStopSec=8
+` + env + `
+[Install]
+WantedBy=graphical-session.target
+`
 }
 
 // Quote each systemd value and escape specifiers. ExecStart uses the ':'
@@ -170,7 +187,6 @@ func checkService() error {
 	return nil
 }
 
-// Restart the service to apply settings, but start it only when asked.
 func restartService(start bool) error {
 	action := "try-restart"
 	if start {
@@ -192,6 +208,12 @@ func manageService(action string) error {
 	return runCommand("systemctl", args...)
 }
 
+const sessionAutostart = `[Desktop Entry]
+Type=Application
+Name=UClip
+Exec=sh -c "if systemctl --user is-enabled --quiet uclip.service; then systemctl --user --no-block restart uclip.service; fi"
+`
+
 func installUnit(name, content string, explicitIPhone bool) error {
 	dir, err := os.UserConfigDir()
 	if err != nil {
@@ -201,10 +223,20 @@ func installUnit(name, content string, explicitIPhone bool) error {
 	if err := installFile(filepath.Join(dir, "systemd", "user", file), []byte(content)); err != nil {
 		return err
 	}
+	enable := "enable"
+	if name == "uclip" {
+		// Replace the old default.target link. Xfce uses XDG autostart
+		// without graphical-session.target. Restart even on the way back
+		// to GNOME if the user manager kept the old X11 process alive.
+		enable = "reenable"
+		if err := installFile(filepath.Join(dir, "autostart", "uclip-session.desktop"), []byte(sessionAutostart)); err != nil {
+			return err
+		}
+	}
 	if err := runCommand("systemctl", "--user", "daemon-reload"); err != nil {
 		return err
 	}
-	if err := runCommand("systemctl", "--user", "enable", "--quiet", file); err != nil {
+	if err := runCommand("systemctl", "--user", enable, "--quiet", file); err != nil {
 		return err
 	}
 	// Keep the previous helper until the replacement unit is installed.
@@ -213,7 +245,38 @@ func installUnit(name, content string, explicitIPhone bool) error {
 			return err
 		}
 	}
-	return runCommand("systemctl", "--user", "restart", file)
+	err = runCommand("systemctl", "--user", "restart", file)
+	if err != nil && name == "uclip" {
+		return fmt.Errorf("%w. Check journalctl --user -u uclip and ensure your desktop exports its display settings to systemd. See %s", err, sessionStartupURL)
+	}
+	return err
+}
+
+// The old executable runs the upgrade, so also check the installed unit
+// from the new CLI, even when the daemon cannot connect to the display.
+func checkDisplayMigration() {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "systemd", "user", "uclip.service"))
+	if err == nil && strings.Contains(string(data), "\nExecStart=:"+unitArg(bin)+" up\n") {
+		if migratedDesktopUnit(bin, string(data)) != "" {
+			fmt.Println("UClip updates the old display settings at service startup. If sync is paused, run uclip start. If the update fails, run uclip setup in your desktop session.")
+			return
+		}
+		warnPinnedDisplay(string(data))
+	}
+}
+
+func warnPinnedDisplay(unit string) {
+	if strings.Contains(unit, `Environment="DISPLAY=`) || strings.Contains(unit, `Environment="WAYLAND_DISPLAY=`) {
+		fmt.Println("Run uclip setup once in your desktop session to update the service's display settings.")
+	}
 }
 
 // Keep paused services stopped and leave other installations alone.
@@ -232,7 +295,17 @@ func restartUpgradedServices(bin string) error {
 		if err != nil {
 			return err
 		}
-		if strings.Contains(string(data), "\nExecStart=:"+unitArg(bin)+" ") {
+		content := string(data)
+		if strings.Contains(content, "\nExecStart=:"+unitArg(bin)+" ") {
+			if unit == "uclip.service" {
+				migrated, err := migrateDesktopUnit(dir, bin, content, false)
+				if err != nil {
+					return fmt.Errorf("update desktop service: %w", err)
+				}
+				if !migrated {
+					warnPinnedDisplay(content)
+				}
+			}
 			args = append(args, unit)
 		} else if unit == "uclip-iphone.service" {
 			otherPhone = true

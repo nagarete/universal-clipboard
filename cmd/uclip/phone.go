@@ -21,9 +21,6 @@ import (
 	"github.com/narasaka/universal-clipboard/internal/iphone"
 )
 
-// Phone sync runs on Linux and Windows. macOS gets iPhone copies through
-// Universal Clipboard.
-
 func phoneSetupFlags() []cli.Flag {
 	return []cli.Flag{
 		&cli.BoolFlag{Name: "iphone", Usage: "also set up iPhone sync (requires an unlocked iPhone via USB)"},
@@ -33,7 +30,6 @@ func phoneSetupFlags() []cli.Flag {
 	}
 }
 
-// phoneSetupComplete reports how the phone set up by uclip setup syncs.
 func phoneSetupComplete(cfg *config.Config, useIPhone, useAndroid, wifi, reuse bool, logs string) error {
 	if useIPhone && !cfg.IPhoneEnabled {
 		setupComplete("iPhone sync is still paused.", "Resume  uclip start --iphone")
