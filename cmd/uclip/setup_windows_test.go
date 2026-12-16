@@ -164,6 +164,20 @@ func TestSetupKeepsTheAdbServerOfTheSameProfile(t *testing.T) {
 		})
 		return taskXML(`C:\uclip.exe`, "S-1-5-21-1", env), adbServer
 	}
+	restored := func(task string) []string {
+		t.Helper()
+		useShell("ADB_SERVER_SOCKET=tcp:localhost:5038", "ANDROID_ADB_SERVER_ADDRESS=192.0.2.9")
+		if err := useTaskEnv([]byte(task)); err != nil {
+			t.Fatal(err)
+		}
+		var env []string
+		for _, key := range adbKeys {
+			if value, ok := os.LookupEnv(key); ok {
+				env = append(env, key+"="+value)
+			}
+		}
+		return env
+	}
 	custom := []string{"ANDROID_ADB_SERVER_ADDRESS=192.0.2.8", "ANDROID_ADB_SERVER_PORT=15041"}
 
 	usePairedProfile()
@@ -177,12 +191,20 @@ func TestSetupKeepsTheAdbServerOfTheSameProfile(t *testing.T) {
 		}
 	}
 	useShell("ANDROID_ADB_SERVER_PORT=5040")
-	if _, adbServer := setup(task, false); !slices.Equal(adbServer, []string{"ANDROID_ADB_SERVER_PORT=5040"}) {
+	shellPort, adbServer := setup(task, false)
+	if !slices.Equal(adbServer, []string{"ANDROID_ADB_SERVER_PORT=5040"}) {
 		t.Fatalf("setup with a shell adb port uses %q", adbServer)
 	}
+	if env := restored(shellPort); !slices.Equal(env, adbServer) {
+		t.Fatalf("the service uses adb server %q, want %q", env, adbServer)
+	}
 	useShell()
-	if _, adbServer := setup(task, true); len(adbServer) != 0 {
+	defaultServer, adbServer := setup(task, true)
+	if len(adbServer) != 0 {
 		t.Fatalf("pairing Android again uses %q, want the default adb server", adbServer)
+	}
+	if env := restored(defaultServer); len(env) != 0 {
+		t.Fatalf("the service uses adb server %q, want the default adb server", env)
 	}
 	usePairedProfile()
 	if _, adbServer := setup(task, false); len(adbServer) != 0 {

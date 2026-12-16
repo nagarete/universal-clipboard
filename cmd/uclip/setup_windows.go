@@ -154,6 +154,9 @@ func applyTaskEnv(encoded []string) error {
 	if err != nil {
 		return err
 	}
+	for _, key := range androidEnvKeys {
+		os.Unsetenv(key)
+	}
 	for _, entry := range env {
 		key, value, _ := strings.Cut(entry, "=")
 		if err := os.Setenv(key, value); err != nil {
