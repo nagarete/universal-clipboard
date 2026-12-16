@@ -510,13 +510,20 @@ func replaceService(ctx context.Context, cfg *config.Config, task string) error 
 		return err
 	}
 	defer unlock()
+	stopped, err := stopService()
+	if err != nil {
+		return err
+	}
 	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", task, "/F"); err != nil {
+		if stopped {
+			return fmt.Errorf("UClip stopped but the login task could not be updated. Run uclip start to resume the previous setup: %w", err)
+		}
 		return err
 	}
-	if _, err := stopService(); err != nil {
-		return err
+	if err := startService(ctx, cfg); err != nil {
+		return fmt.Errorf("the login task was updated but startup failed. Run uclip setup again from the intended profile: %w", err)
 	}
-	return startService(ctx, cfg)
+	return nil
 }
 
 func utf16File(text string) []byte {
