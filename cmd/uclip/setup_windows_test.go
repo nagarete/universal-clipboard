@@ -1,31 +1,335 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/urfave/cli/v3"
+	"golang.org/x/sys/windows"
+
+	"github.com/narasaka/universal-clipboard/internal/config"
+	"github.com/narasaka/universal-clipboard/internal/protocol"
 )
 
-func TestTaskRunsExecutableHidden(t *testing.T) {
-	bin := `C:\Program Files\R&D <tools>\uclip.exe`
-	var task struct {
-		UserID string `xml:"Triggers>LogonTrigger>UserId"`
-		Exec   struct {
-			Command   string
-			Arguments string
-		} `xml:"Actions>Exec"`
-		Battery string `xml:"Settings>DisallowStartIfOnBatteries"`
-	}
-	decoder := xml.NewDecoder(strings.NewReader(taskXML(bin, "S-1-5-21-1")))
+type parsedTask struct {
+	UserID string `xml:"Triggers>LogonTrigger>UserId"`
+	Exec   struct {
+		Command   string
+		Arguments string
+	} `xml:"Actions>Exec"`
+	Battery string `xml:"Settings>DisallowStartIfOnBatteries"`
+}
+
+func parseTask(t *testing.T, text string) parsedTask {
+	t.Helper()
+	var task parsedTask
+	decoder := xml.NewDecoder(strings.NewReader(text))
 	decoder.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
 	if err := decoder.Decode(&task); err != nil {
 		t.Fatal(err)
 	}
+	return task
+}
+
+func useTestService(t *testing.T) {
+	t.Helper()
+	var suffix [8]byte
+	rand.Read(suffix[:])
+	id := hex.EncodeToString(suffix[:])
+	event, name := stopEvent, taskName
+	stopEvent = windows.StringToUTF16Ptr(`Local\dev.narasaka.uclip.test-` + id)
+	taskName = func() string { return "UClip-test-" + id }
+	t.Cleanup(func() { stopEvent, taskName = event, name })
+}
+
+func TestTaskRunsExecutableHidden(t *testing.T) {
+	bin := `C:\Program Files\R&D <tools>\uclip.exe`
+	task := parseTask(t, taskXML(bin, "S-1-5-21-1", nil))
 	if task.Exec.Command != "conhost.exe" || task.Exec.Arguments != `--headless "C:\Program Files\R&D <tools>\uclip.exe" up --service` {
 		t.Fatalf("action %+v", task.Exec)
 	}
 	if task.UserID != "S-1-5-21-1" || task.Battery != "false" {
 		t.Fatalf("task %+v", task)
+	}
+}
+
+func TestLogonTaskKeepsSetupEnvironment(t *testing.T) {
+	shell := t.TempDir()
+	t.Chdir(shell)
+	want := map[string]string{
+		"XDG_CONFIG_HOME":            `R&D cfg %USERPROFILE%`,
+		"TS_SOCKET":                  `\\.\pipe\tailscale "test"\`,
+		"ADB_SERVER_SOCKET":          "tcp:localhost:5038",
+		"ANDROID_ADB_SERVER_ADDRESS": "192.0.2.8",
+		"ANDROID_ADB_SERVER_PORT":    "15041",
+	}
+	for key, value := range want {
+		t.Setenv(key, value)
+	}
+	if env, err := setupEnv(); err != nil || len(env) != 2 {
+		t.Fatalf("setup without Android keeps %q (%v)", env, err)
+	}
+	if err := installFile(androidPairingPath(), []byte(`{"serial":"R5CT0000000"}`)); err != nil {
+		t.Fatal(err)
+	}
+	env, err := setupEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want["XDG_CONFIG_HOME"] = filepath.Join(shell, want["XDG_CONFIG_HOME"])
+	task := parseTask(t, taskXML(`C:\Program Files\uclip.exe`, "S-1-5-21-1", env))
+	args, err := windows.DecomposeCommandLine(task.Exec.Arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args) < 4 || args[0] != "--headless" || !slices.Equal(args[2:4], []string{"up", "--service"}) {
+		t.Fatalf("arguments %q", args)
+	}
+	for key := range want {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
+
+	cmd := command()
+	up := cmd.Command("up")
+	var configPath string
+	var phoneBridges bool
+	got := map[string]string{}
+	up.Action = func(_ context.Context, c *cli.Command) error {
+		configPath, phoneBridges = c.String("config"), usePhoneBridges(c)
+		for key := range want {
+			got[key] = os.Getenv(key)
+		}
+		return nil
+	}
+	serviceArgs := slices.DeleteFunc(slices.Clone(args[2:]), func(arg string) bool { return arg == "--service" })
+	if err := cmd.Run(context.Background(), append([]string{"uclip"}, serviceArgs...)); err != nil {
+		t.Fatal(err)
+	}
+	if wantPath := filepath.Join(want["XDG_CONFIG_HOME"], "uclip", "config.json"); configPath != wantPath {
+		t.Fatalf("service reads %s, want %s", configPath, wantPath)
+	}
+	if !phoneBridges {
+		t.Fatal("service config is not the default profile, so phone sync would not run")
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Fatalf("%s = %q, want %q", key, got[key], value)
+		}
+	}
+}
+
+func TestStartReadsTheConfigOfTheLogonTask(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "service config")
+	task := taskXML(`C:\uclip.exe`, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "shell config"))
+	if err := useTaskEnv([]byte(task)); err != nil {
+		t.Fatal(err)
+	}
+	if path, want := config.DefaultPath(), filepath.Join(dir, "uclip", "config.json"); path != want {
+		t.Fatalf("uclip start checks %s, want %s", path, want)
+	}
+}
+
+func TestServiceConfigKeepsOneDeviceID(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path := config.DefaultPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"port": 9000, "custom": {"keep": true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadServiceConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DeviceID != service.DeviceID || service.Port != 9000 {
+		t.Fatalf("setup expects device %s on port %d, service uses %s on port %d", cfg.DeviceID, cfg.Port, service.DeviceID, service.Port)
+	}
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"keep": true`) {
+		t.Fatalf("saving the device ID dropped a setting:\n%s", data)
+	}
+}
+
+func TestServiceConfigKeepsALinkedConfig(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	target := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(target, []byte(`{"port": 9000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := config.DefaultPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("symlinks do not resolve here: %v", err)
+	}
+	cfg, err := loadServiceConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("config.json is no longer a link: %v", err)
+	}
+	saved, err := config.Load(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.DeviceID != cfg.DeviceID {
+		t.Fatalf("linked config has device %s, setup expects %s", saved.DeviceID, cfg.DeviceID)
+	}
+}
+
+func TestStopSignalsRunningServiceWithoutTask(t *testing.T) {
+	useTestService(t)
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	signalled := make(chan struct{})
+	go func() {
+		if event, _ := windows.WaitForSingleObject(h, 10_000); event == windows.WAIT_OBJECT_0 {
+			close(signalled)
+		}
+		windows.CloseHandle(h)
+	}()
+	if err := manageService("stop"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-signalled:
+	case <-time.After(time.Second):
+		t.Fatal("UClip was not signalled to stop")
+	}
+}
+
+func TestStopReportsServiceItCannotSignal(t *testing.T) {
+	useTestService(t)
+	sd, err := windows.SecurityDescriptorFromString("D:P")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	h, err := windows.CreateEvent(sa, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err := manageService("stop"); err == nil || errors.Is(err, errNoService) {
+		t.Fatalf("stop returned %v for a running UClip it cannot signal", err)
+	}
+}
+
+func TestStopWithoutServiceExplainsNothingIsInstalled(t *testing.T) {
+	useTestService(t)
+	if err := manageService("stop"); !errors.Is(err, errNoService) {
+		t.Fatalf("stop returned %v, want %v", err, errNoService)
+	}
+}
+
+func fakeSchtasks(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "schtasks.cmd"), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestTaskLookupTellsAMissingTaskFromAFailingScheduler(t *testing.T) {
+	useTestService(t)
+	listing := func(name string) string {
+		return `@if "%2"=="/FO" (echo "\` + name + `","N/A","Ready"& exit /b 0)` + "\r\n"
+	}
+	for _, tc := range []struct {
+		name, script, message string
+		absent                bool
+	}{
+		{"scheduler unavailable", "@exit /b 1\r\n", "exit status 1", false},
+		{"listed but unreadable", listing(taskName()) + "@echo ERROR: Access is denied.>&2\r\n@exit /b 1\r\n", "Access is denied", false},
+		{"absent", listing(taskName()+"-other") + "@exit /b 1\r\n", errNoService.Error(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeSchtasks(t, tc.script)
+			_, err := registeredTask()
+			if err == nil || errors.Is(err, errNoService) != tc.absent || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("got %v, want an error with %q, missing task %v", err, tc.message, tc.absent)
+			}
+		})
+	}
+}
+
+func unusedPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func TestStartRunsATaskThatExitsAtOnceOnlyAFewTimes(t *testing.T) {
+	useTestService(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeSchtasks(t, `@echo run>>"`+runs+`"`+"\r\n")
+	if err := startService(context.Background(), &config.Config{Port: unusedPort(t), DeviceID: "service"}); err == nil {
+		t.Fatal("started a task that never ran UClip")
+	}
+	data, _ := os.ReadFile(runs)
+	if n := strings.Count(string(data), "run"); n == 0 || n > 5 {
+		t.Fatalf("ran the task %d times", n)
+	}
+}
+
+func TestSetupNeedsThePortAndTheServiceDeviceID(t *testing.T) {
+	useTestService(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(protocol.PeerHealth{Version: "test", DeviceID: "foreground"})
+	}))
+	defer server.Close()
+	cfg := &config.Config{Port: server.Listener.Addr().(*net.TCPAddr).Port, DeviceID: "service"}
+	if err := checkForeground(context.Background(), cfg.Port); err == nil {
+		t.Fatal("setup would start UClip on a port another UClip uses")
+	}
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := startService(ctx, cfg); err == nil {
+		t.Fatal("start accepted a UClip with another device ID")
+	}
+}
+
+func TestLogStaysInTheUserCacheWithoutLocalAppData(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", "")
+	if path := logPath(); !filepath.IsAbs(path) {
+		t.Fatalf("service logs to %s, relative to its working directory", path)
 	}
 }

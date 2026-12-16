@@ -142,6 +142,9 @@ func runIPhone(ctx context.Context, c *cli.Command) error {
 // Update only the selected setting. Preserve other fields, including ones
 // that this version of the CLI doesn't recognize.
 func setPhoneSync(action string, useIPhone, useAndroid bool) error {
+	if err := useServiceEnv(); err != nil {
+		return err
+	}
 	if useIPhone {
 		if hasLegacyIPhoneUnit() {
 			return errors.New("run uclip setup --iphone --reuse (add --wifi if you use it) to migrate the separate iPhone service first")
