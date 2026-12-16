@@ -364,6 +364,11 @@ func restartService(start bool) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockService()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	stopped, err := stopService()
 	if err != nil {
 		return err
