@@ -9,8 +9,6 @@ import (
 	"github.com/narasaka/universal-clipboard/internal/protocol"
 )
 
-// macOS and Windows keep copied text after this process exits, so a
-// one-shot copy needs no daemon.
 func CopyText(ctx context.Context, data []byte) error {
 	cfg, err := config.Load(config.DefaultPath())
 	if err != nil {

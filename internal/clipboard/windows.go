@@ -5,12 +5,13 @@ package clipboard
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -44,13 +45,32 @@ const (
 	gmemMoveable  = 0x0002
 )
 
-// Password managers mark secrets with the formats that keep them out of
-// clipboard history and cloud clipboard. UClip syncs to other devices, so
-// it honors both.
-var (
-	excludeFormat = sync.OnceValue(func() uintptr { return registerFormat("ExcludeClipboardContentFromMonitorProcessing") })
-	cloudFormat   = sync.OnceValue(func() uintptr { return registerFormat("CanUploadToCloudClipboard") })
-)
+type privacyMarkers struct {
+	privateIfPresent []uintptr
+	privateUnlessSet []uintptr
+}
+
+var loadPrivacyMarkers = sync.OnceValues(func() (privacyMarkers, error) {
+	present, err := registerFormats("ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
+	if err != nil {
+		return privacyMarkers{}, err
+	}
+	flags, err := registerFormats("CanUploadToCloudClipboard", "CanIncludeInClipboardHistory")
+	if err != nil {
+		return privacyMarkers{}, err
+	}
+	return privacyMarkers{privateIfPresent: present, privateUnlessSet: flags}, nil
+})
+
+func registerFormats(names ...string) ([]uintptr, error) {
+	ids := make([]uintptr, len(names))
+	for i, name := range names {
+		if ids[i] = registerFormat(name); ids[i] == 0 {
+			return nil, fmt.Errorf("register clipboard format %s", name)
+		}
+	}
+	return ids, nil
+}
 
 func registerFormat(name string) uintptr {
 	id, _, _ := procRegisterClipboardFormat.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))))
@@ -63,17 +83,21 @@ func sequence() uint32 {
 }
 
 type windowsBackend struct {
-	opts Options
+	opts    Options
+	markers privacyMarkers
 
 	mu      sync.Mutex
 	last    uint32
 	written string
 }
 
-// New creates the native Win32 clipboard backend.
 func New(opts Options) (Backend, error) {
 	if err := user32.Load(); err != nil {
 		return nil, fmt.Errorf("load user32: %w", err)
+	}
+	markers, err := loadPrivacyMarkers()
+	if err != nil {
+		return nil, err
 	}
 	if opts.MaxBytes <= 0 {
 		opts.MaxBytes = protocol.DefaultMaxPayloadBytes
@@ -81,7 +105,7 @@ func New(opts Options) (Backend, error) {
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 250 * time.Millisecond
 	}
-	return &windowsBackend{opts: opts, last: sequence()}, nil
+	return &windowsBackend{opts: opts, markers: markers, last: sequence()}, nil
 }
 
 func (b *windowsBackend) Name() string {
@@ -90,8 +114,6 @@ func (b *windowsBackend) Name() string {
 
 func (b *windowsBackend) Close() error { return nil }
 
-// Another application can hold the clipboard while it copies. The clipboard
-// belongs to the thread that opened it until CloseClipboard.
 func withClipboard(ctx context.Context, fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -112,6 +134,9 @@ func withClipboard(ctx context.Context, fn func() error) error {
 		}
 	}
 	defer procCloseClipboard.Call()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("open clipboard: %w", err)
+	}
 	return fn()
 }
 
@@ -120,8 +145,6 @@ func available(format uintptr) bool {
 	return ok != 0
 }
 
-// lockData locks a clipboard format, whose memory stays owned by the
-// clipboard. The size can exceed what the copying application allocated.
 func lockData(format uintptr) (p, size uintptr, unlock func()) {
 	h, _, _ := procGetClipboardData.Call(format)
 	if h == 0 {
@@ -135,7 +158,6 @@ func lockData(format uintptr) (p, size uintptr, unlock func()) {
 	return p, size, func() { procGlobalUnlock.Call(h) }
 }
 
-// getData copies a clipboard format of at most limit bytes.
 func getData(format uintptr, limit int) ([]byte, bool) {
 	p, size, unlock := lockData(format)
 	if unlock == nil {
@@ -152,7 +174,6 @@ func getData(format uintptr, limit int) ([]byte, bool) {
 	return data, true
 }
 
-// setData hands a copy of data to the clipboard, which then owns it.
 func setData(format uintptr, data []byte) error {
 	h, _, err := procGlobalAlloc.Call(gmemMoveable, uintptr(len(data)))
 	if h == 0 {
@@ -174,28 +195,34 @@ func setData(format uintptr, data []byte) error {
 	return nil
 }
 
-func private() bool {
-	if id := excludeFormat(); id != 0 && available(id) {
-		return true
+func (m privacyMarkers) private() bool {
+	for _, id := range m.privateIfPresent {
+		if available(id) {
+			return true
+		}
 	}
-	id := cloudFormat()
-	if id == 0 || !available(id) {
-		return false
+	for _, id := range m.privateUnlessSet {
+		if available(id) && !flagSet(id) {
+			return true
+		}
 	}
-	p, size, unlock := lockData(id)
+	return false
+}
+
+func flagSet(format uintptr) bool {
+	p, size, unlock := lockData(format)
 	if unlock == nil {
 		return false
 	}
 	defer unlock()
-	var allowed uint32
-	if size >= 4 {
-		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&allowed)), p, 4)
+	if size < 4 {
+		return false
 	}
-	return size >= 4 && allowed == 0
+	var value uint32
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&value)), p, 4)
+	return value != 0
 }
 
-// Windows text uses CRLF and other devices use LF. Converting both ways
-// keeps the hash of a synced item stable, so its echo is suppressed.
 func (b *windowsBackend) Read(ctx context.Context) (*protocol.ClipboardItem, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -206,10 +233,9 @@ func (b *windowsBackend) read(ctx context.Context) (*protocol.ClipboardItem, err
 	seq := sequence()
 	var text string
 	err := withClipboard(ctx, func() error {
-		if private() || !available(cfUnicodeText) {
+		if b.markers.private() || !available(cfUnicodeText) {
 			return nil
 		}
-		// Each UTF-8 byte needs at most two UTF-16 code units, as in CRLF.
 		data, ok := getData(cfUnicodeText, 4*(b.opts.MaxBytes+1))
 		if !ok || len(data) < 2 {
 			return nil
@@ -239,44 +265,42 @@ func (b *windowsBackend) Write(ctx context.Context, item *protocol.ClipboardItem
 	if item.Kind != protocol.KindText {
 		return fmt.Errorf("unsupported clipboard kind on Windows: %s", item.Kind)
 	}
+	if !utf8.Valid(item.Data) {
+		return errors.New("clipboard text is not valid UTF-8")
+	}
 	text := strings.ReplaceAll(strings.ReplaceAll(string(item.Data), "\r\n", "\n"), "\n", "\r\n")
-	units := append(utf16.Encode([]rune(text)), 0)
+	units, err := windows.UTF16FromString(text)
+	if err != nil {
+		return errors.New("clipboard text contains a NUL character")
+	}
 	data := make([]byte, 2*len(units))
 	for i, u := range units {
 		binary.LittleEndian.PutUint16(data[2*i:], u)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	err := withClipboard(ctx, func() error {
+	err = withClipboard(ctx, func() error {
 		if ok, _, err := procEmptyClipboard.Call(); ok == 0 {
 			return fmt.Errorf("EmptyClipboard: %w", err)
 		}
 		return setData(cfUnicodeText, data)
 	})
-	// Watch matches this text rather than a sequence number. Another
-	// application can copy right after CloseClipboard, and that copy must
-	// still sync.
 	if err == nil {
 		b.written = strings.ReplaceAll(text, "\r\n", "\n")
 	}
 	return err
 }
 
-// next reads a changed clipboard that UClip did not write. Holding mu keeps
-// a Write from landing between the read and the own-write check.
 func (b *windowsBackend) next(ctx context.Context) *protocol.ClipboardItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if sequence() == b.last {
 		return nil
 	}
-	// A busy clipboard leaves the sequence unseen, so the next tick retries.
 	item, err := b.read(ctx)
 	if err != nil {
 		return nil
 	}
-	// Any change after a write consumes its marker, even text that read
-	// skips, so a later copy of the same text still syncs.
 	own := item != nil && string(item.Data) == b.written
 	b.written = ""
 	if own {
@@ -285,7 +309,6 @@ func (b *windowsBackend) next(ctx context.Context) *protocol.ClipboardItem {
 	return item
 }
 
-// GetClipboardSequenceNumber changes on every copy, like macOS changeCount.
 func (b *windowsBackend) Watch(ctx context.Context) (<-chan ChangeEvent, error) {
 	ch := make(chan ChangeEvent, 1)
 	go func() {
