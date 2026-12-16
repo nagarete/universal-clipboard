@@ -147,6 +147,11 @@ func runIPhone(ctx context.Context, c *cli.Command) error {
 // Update only the selected setting. Preserve other fields, including ones
 // that this version of the CLI doesn't recognize.
 func setPhoneSync(action string, useIPhone, useAndroid bool) error {
+	unlock, err := lockService()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	serviceStatus, err := useServiceEnv()
 	if err != nil {
 		return err
