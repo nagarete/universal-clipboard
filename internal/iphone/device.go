@@ -134,7 +134,6 @@ func Pair(ctx context.Context, id string, wifi bool) (string, error) {
 			if err == nil {
 				break
 			}
-			// A locked iPhone refuses to show Trust until it is unlocked.
 			if strings.Contains(err.Error(), "PasswordProtected") {
 				if !locked {
 					fmt.Fprintln(os.Stderr, "Unlock the iPhone to continue.")
