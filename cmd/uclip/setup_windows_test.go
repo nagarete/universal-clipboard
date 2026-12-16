@@ -692,3 +692,122 @@ func TestStartRecognizesTheTaskInAnotherSession(t *testing.T) {
 		t.Fatalf("expected a single launch, got %q, %v", data, err)
 	}
 }
+
+func TestStopDuringStartKeepsUClipStopped(t *testing.T) {
+	useTestService(t)
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var healthy atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(protocol.PeerHealth{Version: "test", DeviceID: "service"})
+	}))
+	defer server.Close()
+	dir := filepath.Join(t.TempDir(), "service config")
+	if err := config.Save(filepath.Join(dir, "uclip", "config.json"), &config.Config{DeviceID: "service", Port: server.Listener.Addr().(*net.TCPAddr).Port}); err != nil {
+		t.Fatal(err)
+	}
+	task := filepath.Join(t.TempDir(), "task.xml")
+	if err := os.WriteFile(task, []byte(taskXML(`C:\uclip.exe`, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeSchtasks(t, `@if "%1"=="/Run" (echo run>>"`+runs+`"& exit /b 0)`+"\r\n"+`@type "`+task+`"`+"\r\n")
+	stopper := exec.Command(helper, "-test.run=^TestHelperStopsUClip$")
+	stopper.Env = append(os.Environ(), "UCLIP_TEST_STOP_EVENT="+windows.UTF16PtrToString(stopEvent))
+	output, err := stopper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(runs); err == nil {
+				break
+			}
+		}
+		if err := stopper.Start(); err != nil {
+			stopped <- err
+			return
+		}
+		bufio.NewReader(output).ReadString('\n')
+		exited := make(chan error, 1)
+		go func() { exited <- stopper.Wait() }()
+		select {
+		case err := <-exited:
+			exited <- err
+		case <-time.After(1500 * time.Millisecond):
+		}
+		h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+		if h == 0 {
+			stopped <- err
+			return
+		}
+		healthy.Store(true)
+		select {
+		case err := <-exited:
+			stopped <- err
+			windows.WaitForSingleObject(h, 5_000)
+		default:
+			windows.WaitForSingleObject(h, 10_000)
+			healthy.Store(false)
+			windows.CloseHandle(h)
+			stopped <- <-exited
+			return
+		}
+		healthy.Store(false)
+		windows.CloseHandle(h)
+	}()
+	if err := manageService("start"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatalf("uclip stop failed: %v", err)
+	}
+	if running, err := serviceRunning(); err != nil || running {
+		t.Fatalf("uclip stop succeeded, but UClip is running: %v, %v", running, err)
+	}
+}
+
+func TestStartReadsTheTaskEnvironmentOnlyFromTheServiceArguments(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(t.TempDir(), "service config")
+	env := []string{"XDG_CONFIG_HOME=" + dir}
+	oem := strings.NewReplacer("é", "\x82")
+	for _, tc := range []struct {
+		name, bin string
+		env       []string
+		export    func(string) string
+		want      string
+	}{
+		{"executable folder with spaces", `C:\Program Files\--task-env=dGVzdA\uclip.exe`, env, nil, dir},
+		{"executable folder without spaces", `C:\--task-env=dGVzdA\uclip.exe`, env, nil, dir},
+		{"old task in such a folder", `C:\--task-env=dGVzdA\uclip.exe`, nil, nil, filepath.Join(home, ".config")},
+		{"task metadata", `C:\uclip.exe`, env, func(task string) string {
+			return strings.Replace(task, "<Description>", "<Author>PC\\--task-env=dGVzdA</Author><Description>", 1)
+		}, dir},
+		{"localized export with escaped characters", `C:\Users\José\R&D <tools>\--task-env=dGVzdA\uclip.exe`, env, func(task string) string {
+			return oem.Replace(strings.ReplaceAll(task, "&#34;", `"`))
+		}, dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "shell config"))
+			task := taskXML(tc.bin, "S-1-5-21-1", tc.env)
+			if tc.export != nil {
+				task = tc.export(task)
+			}
+			if err := useTaskEnv([]byte(task)); err != nil {
+				t.Fatal(err)
+			}
+			if path, want := config.DefaultPath(), filepath.Join(tc.want, "uclip", "config.json"); path != want {
+				t.Fatalf("uclip start checks %s, want %s", path, want)
+			}
+		})
+	}
+}
