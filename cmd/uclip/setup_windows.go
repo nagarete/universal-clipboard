@@ -241,11 +241,26 @@ func checkService() error {
 	return useTaskEnv(task)
 }
 
-func useServiceEnv() error {
-	if err := checkService(); err != nil && !errors.Is(err, errNoService) {
-		return err
+var errRunningWithoutTask = errors.New("UClip is running without its login task, so sync is still active and phone settings were not changed. Run uclip stop, then uclip setup")
+
+func useServiceEnv() (func() error, error) {
+	serviceErr := checkService()
+	if serviceErr != nil && !errors.Is(serviceErr, errNoService) {
+		return nil, serviceErr
 	}
-	return nil
+	return func() error {
+		if serviceErr == nil {
+			return nil
+		}
+		running, err := serviceRunning()
+		if err != nil {
+			return err
+		}
+		if running {
+			return errRunningWithoutTask
+		}
+		return serviceErr
+	}, nil
 }
 
 func checkForeground(ctx context.Context, port int) error {
