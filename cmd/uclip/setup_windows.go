@@ -168,7 +168,23 @@ func taskEnvTokens(task []byte) []string {
 }
 
 func useTaskEnv(task []byte) error {
+	os.Unsetenv("XDG_CONFIG_HOME")
 	return applyTaskEnv(taskEnvTokens(task))
+}
+
+func taskServiceRunning(task []byte) bool {
+	if useTaskEnv(task) != nil {
+		return false
+	}
+	path := config.DefaultPath()
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return false
+	}
+	return daemonHealth(context.Background(), fmt.Sprintf("127.0.0.1:%d", cfg.Port)).DeviceID == cfg.DeviceID
 }
 
 func loadServiceConfig() (*config.Config, error) {
@@ -369,14 +385,11 @@ func restartService(start bool) error {
 	if err != nil {
 		return err
 	}
-	running, err := serviceRunning()
+	stopped, err := stopService()
 	if err != nil {
 		return err
 	}
-	if _, err := stopService(); err != nil {
-		return err
-	}
-	if !running && !start {
+	if !stopped && !start {
 		return nil
 	}
 	return startService(context.Background(), cfg)
@@ -388,8 +401,14 @@ func manageService(action string) error {
 		if err != nil || stopped {
 			return err
 		}
-		_, err = registeredTask()
-		return err
+		task, err := registeredTask()
+		if err != nil {
+			return err
+		}
+		if taskServiceRunning(task) {
+			return errors.New("UClip is still running in another Windows session. Run uclip stop from the desktop session")
+		}
+		return nil
 	}
 	if err := checkService(); err != nil {
 		return err
@@ -545,8 +564,15 @@ func utf16File(text string) []byte {
 
 func restartUpgradedServices(bin string) error {
 	running, err := serviceRunning()
-	if err != nil || !running {
+	if err != nil {
 		return err
+	}
+	if !running {
+		task, err := queryTask(taskName())
+		if err == nil && bytes.Contains(task, []byte(installID(bin))) && taskServiceRunning(task) {
+			return errors.New("UClip is still running the previous version in another Windows session. Run uclip stop and uclip start from the desktop session")
+		}
+		return nil
 	}
 	task, err := registeredTask()
 	if errors.Is(err, errNoService) {
