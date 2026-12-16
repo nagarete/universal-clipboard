@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -14,7 +17,9 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -27,12 +32,16 @@ import (
 	"github.com/narasaka/universal-clipboard/internal/config"
 )
 
-func taskName() string {
+var taskName = func() string {
 	if account, err := user.Current(); err == nil {
 		return "UClip-" + account.Uid
 	}
 	return "UClip"
 }
+
+var taskEnvKeys = []string{"XDG_CONFIG_HOME", "TS_SOCKET", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"}
+
+var taskEnvArg = regexp.MustCompile(`--task-env=([A-Za-z0-9_-]+)`)
 
 var errAddrInUse error = windows.WSAEADDRINUSE
 
@@ -43,7 +52,7 @@ func logPath() string {
 	return filepath.Join(dir, "uclip", "uclip.log")
 }
 
-func taskXML(bin, sid string) string {
+func taskXML(bin, sid string, env []string) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>UClip desktop clipboard sync</Description><Documentation>%[3]s</Documentation></RegistrationInfo>
@@ -61,7 +70,7 @@ func taskXML(bin, sid string) string {
     <Exec><Command>conhost.exe</Command><Arguments>%[1]s</Arguments></Exec>
   </Actions>
 </Task>
-`, html.EscapeString(taskArgs(bin)), html.EscapeString(sid), installID(bin))
+`, html.EscapeString(taskArgs(bin, env)), html.EscapeString(sid), installID(bin))
 }
 
 func installID(bin string) string {
@@ -72,8 +81,80 @@ func installID(bin string) string {
 	return "uclip-install-" + hex.EncodeToString(sum[:16])
 }
 
-func taskArgs(bin string) string {
-	return "--headless " + syscall.EscapeArg(bin) + " up --service"
+func taskArgs(bin string, env []string) string {
+	args := "--headless " + syscall.EscapeArg(bin) + " up --service"
+	for _, entry := range env {
+		args += " --task-env=" + base64.RawURLEncoding.EncodeToString([]byte(entry))
+	}
+	return args
+}
+
+func setupEnv() ([]string, error) {
+	var env []string
+	for _, key := range taskEnvKeys {
+		value := os.Getenv(key)
+		if value == "" {
+			continue
+		}
+		if key == "XDG_CONFIG_HOME" {
+			absolute, err := filepath.Abs(value)
+			if err != nil {
+				return nil, fmt.Errorf("resolve XDG_CONFIG_HOME: %w", err)
+			}
+			value = absolute
+		}
+		env = append(env, key+"="+value)
+	}
+	return env, nil
+}
+
+func applyTaskEnv(encoded []string) error {
+	for _, token := range encoded {
+		entry, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil {
+			return fmt.Errorf("read the UClip task environment: %w", err)
+		}
+		key, value, _ := strings.Cut(string(entry), "=")
+		if !slices.Contains(taskEnvKeys, key) {
+			return fmt.Errorf("the UClip task sets unsupported variable %q. Run uclip setup again", key)
+		}
+		if err := os.Setenv(key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func useTaskEnv(task []byte) error {
+	var encoded []string
+	for _, match := range taskEnvArg.FindAllSubmatch(task, -1) {
+		encoded = append(encoded, string(match[1]))
+	}
+	return applyTaskEnv(encoded)
+}
+
+func loadServiceConfig() (*config.Config, error) {
+	path := config.DefaultPath()
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var saved struct {
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil, err
+	}
+	if saved.DeviceID == "" {
+		if err := config.Save(path, cfg); err != nil {
+			return nil, fmt.Errorf("save the UClip device ID: %w", err)
+		}
+	}
+	return cfg, nil
 }
 
 func schtasks(args ...string) ([]byte, error) {
@@ -84,52 +165,79 @@ func schtasks(args ...string) ([]byte, error) {
 	return out, nil
 }
 
-func taskExists() bool {
-	_, err := schtasks("/Query", "/TN", taskName())
-	return err == nil
+func registeredTask() ([]byte, error) {
+	task, err := queryTask(taskName())
+	if err == nil {
+		return task, nil
+	}
+	var failure taskQueryError
+	if errors.As(err, &failure) {
+		var suffix [8]byte
+		rand.Read(suffix[:])
+		_, absentErr := queryTask(taskName() + "-absent-" + hex.EncodeToString(suffix[:]))
+		var absent taskQueryError
+		if errors.As(absentErr, &absent) && absent == failure {
+			return nil, errNoService
+		}
+	}
+	return nil, fmt.Errorf("read the UClip task: %w", err)
 }
 
-func serviceRunning() bool {
+func serviceRunning() (bool, error) {
 	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, stopEvent)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, fmt.Errorf("check whether UClip is running: %w", err)
 	}
 	windows.CloseHandle(h)
-	return true
+	return true, nil
 }
 
-func stopService() error {
+func stopService() (bool, error) {
 	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, stopEvent)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return false, nil
+	}
 	if err != nil {
-		return nil
+		return false, fmt.Errorf("signal UClip to stop: %w", err)
 	}
 	err = windows.SetEvent(h)
 	windows.CloseHandle(h)
 	if err != nil {
-		return fmt.Errorf("signal UClip to stop: %w", err)
+		return false, fmt.Errorf("signal UClip to stop: %w", err)
 	}
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		if !serviceRunning() {
-			return nil
+		running, err := serviceRunning()
+		if err != nil || !running {
+			return true, err
 		}
 	}
-	return fmt.Errorf("UClip is still stopping. Check %s", logPath())
+	return true, fmt.Errorf("UClip is still stopping. Check %s", logPath())
 }
 
-func checkForeground(ctx context.Context, port int) error {
-	if !serviceRunning() && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", port)).DeviceID != "" {
+func checkForeground(ctx context.Context, cfg *config.Config) error {
+	running, err := serviceRunning()
+	if err != nil {
+		return err
+	}
+	if !running && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", cfg.Port)).DeviceID == cfg.DeviceID {
 		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
 	}
 	return nil
 }
 
-func startService(ctx context.Context, port int) error {
-	address := fmt.Sprintf("127.0.0.1:%d", port)
+func startService(ctx context.Context, cfg *config.Config) error {
+	address := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
 	var runErr error
 	started := false
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
-		running := serviceRunning()
-		if running && daemonHealth(ctx, address).DeviceID != "" {
+		running, err := serviceRunning()
+		if err != nil {
+			return err
+		}
+		if running && daemonHealth(ctx, address).DeviceID == cfg.DeviceID {
 			return nil
 		}
 		if started && !running {
@@ -152,32 +260,54 @@ func startService(ctx context.Context, port int) error {
 }
 
 func manageService(action string) error {
-	if !taskExists() {
-		return errNoService
-	}
 	if action == "stop" {
-		return stopService()
+		stopped, err := stopService()
+		if err != nil || stopped {
+			return err
+		}
+		_, err = registeredTask()
+		return err
 	}
-	cfg, err := config.Load(config.DefaultPath())
+	task, err := registeredTask()
+	if err != nil {
+		return err
+	}
+	if err := useTaskEnv(task); err != nil {
+		return err
+	}
+	cfg, err := loadServiceConfig()
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	if err := checkForeground(ctx, cfg.Port); err != nil {
+	if err := checkForeground(ctx, cfg); err != nil {
 		return err
 	}
-	return startService(ctx, cfg.Port)
+	return startService(ctx, cfg)
 }
 
 func setupFlags() []cli.Flag { return nil }
 
 func addPlatformCommands(cmd *cli.Command) {
 	up := cmd.Command("up")
-	up.Flags = append(up.Flags, &cli.BoolFlag{Name: "service", Hidden: true})
+	up.Flags = append(up.Flags,
+		&cli.BoolFlag{Name: "service", Hidden: true},
+		&cli.StringSliceFlag{Name: "task-env", Hidden: true},
+	)
 	up.Before = serviceMode
 }
 
 func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
+	if encoded := c.StringSlice("task-env"); len(encoded) > 0 {
+		if err := applyTaskEnv(encoded); err != nil {
+			return ctx, err
+		}
+		if !c.IsSet("config") {
+			if err := c.Set("config", config.DefaultPath()); err != nil {
+				return ctx, err
+			}
+		}
+	}
 	if !c.Bool("service") {
 		return ctx, nil
 	}
@@ -227,11 +357,15 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 	backend.Close()
-	cfg, err := config.Load(config.DefaultPath())
+	env, err := setupEnv()
 	if err != nil {
 		return err
 	}
-	if err := checkForeground(ctx, cfg.Port); err != nil {
+	cfg, err := loadServiceConfig()
+	if err != nil {
+		return err
+	}
+	if err := checkForeground(ctx, cfg); err != nil {
 		return err
 	}
 	account, err := user.Current()
@@ -244,16 +378,16 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "task.xml")
-	if err := os.WriteFile(path, utf16File(taskXML(bin, account.Uid)), 0600); err != nil {
+	if err := os.WriteFile(path, utf16File(taskXML(bin, account.Uid, env)), 0600); err != nil {
 		return err
 	}
 	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", path, "/F"); err != nil {
 		return err
 	}
-	if err := stopService(); err != nil {
+	if _, err := stopService(); err != nil {
 		return err
 	}
-	if err := startService(ctx, cfg.Port); err != nil {
+	if err := startService(ctx, cfg); err != nil {
 		return err
 	}
 	setupComplete("Desktop sync starts automatically at login.",
@@ -271,32 +405,43 @@ func utf16File(text string) []byte {
 }
 
 func restartUpgradedServices(bin string) error {
-	if !serviceRunning() {
-		return nil
+	running, err := serviceRunning()
+	if err != nil || !running {
+		return err
 	}
-	task, err := queryTask()
+	task, err := registeredTask()
+	if errors.Is(err, errNoService) {
+		return errors.New("UClip is running without its login task. Run uclip setup to restart it")
+	}
 	if err != nil {
-		return fmt.Errorf("read the UClip task: %w", err)
+		return err
 	}
 	if !bytes.Contains(task, []byte(installID(bin))) {
 		return nil
 	}
-	cfg, err := config.Load(config.DefaultPath())
+	if err := useTaskEnv(task); err != nil {
+		return err
+	}
+	cfg, err := loadServiceConfig()
 	if err != nil {
 		return err
 	}
-	if err := stopService(); err != nil {
+	if _, err := stopService(); err != nil {
 		return err
 	}
-	return startService(context.Background(), cfg.Port)
+	return startService(context.Background(), cfg)
 }
 
-func queryTask() ([]byte, error) {
-	cmd := exec.Command("schtasks", "/Query", "/TN", taskName(), "/XML")
+type taskQueryError string
+
+func (e taskQueryError) Error() string { return string(e) }
+
+func queryTask(name string) ([]byte, error) {
+	cmd := exec.Command("schtasks", "/Query", "/TN", name, "/XML")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 	out, err := cmd.Output()
 	if exit, ok := err.(*exec.ExitError); ok {
-		return nil, errors.New(strings.TrimSpace(string(exit.Stderr)))
+		return nil, taskQueryError(strings.TrimSpace(string(exit.Stderr)))
 	}
 	return out, err
 }
