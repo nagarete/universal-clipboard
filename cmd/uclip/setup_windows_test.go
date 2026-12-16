@@ -586,3 +586,24 @@ func TestUpgradeKeepsUClipStoppedDuringTheTaskLookup(t *testing.T) {
 		t.Fatalf("upgrade started UClip after uclip stop: %v", err)
 	}
 }
+
+func TestStartRecognizesTheTaskInAnotherSession(t *testing.T) {
+	useTestService(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeSchtasks(t, `@if "%1"=="/Run" echo run>>"`+runs+`"`+"\r\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := os.Stat(runs); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(protocol.PeerHealth{Version: "test", DeviceID: "desktop"})
+	}))
+	defer server.Close()
+	cfg := &config.Config{Port: server.Listener.Addr().(*net.TCPAddr).Port, DeviceID: "desktop"}
+	if err := startService(context.Background(), cfg); err != nil {
+		t.Fatalf("start failed while the desktop task was healthy: %v", err)
+	}
+	if data, err := os.ReadFile(runs); err != nil || strings.Count(string(data), "run") != 1 {
+		t.Fatalf("expected a single launch, got %q, %v", data, err)
+	}
+}
