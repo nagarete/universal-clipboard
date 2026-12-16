@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,9 +13,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -431,9 +434,10 @@ func TestStopAndUpgradeLeaveOtherUClipSetupsAlone(t *testing.T) {
 func TestHelperStopsUClip(t *testing.T) {
 	event := os.Getenv("UCLIP_TEST_STOP_EVENT")
 	if event == "" {
-		t.Skip("runs as the concurrent uclip stop of TestUpgradeKeepsUClipStoppedDuringTheTaskLookup")
+		t.Skip("runs as the concurrent uclip stop of the upgrade tests")
 	}
 	stopEvent = windows.StringToUTF16Ptr(event)
+	os.Stdout.WriteString("stopping\n")
 	if err := manageService("stop"); err != nil {
 		t.Fatal(err)
 	}
@@ -473,6 +477,83 @@ func TestUpgradeKeepsUClipStoppedDuringTheTaskLookup(t *testing.T) {
 	if _, err := os.Stat(runs); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("upgrade started UClip after uclip stop: %v", err)
 	}
+}
+
+func stopDuringRestart(t *testing.T, restart func() error) {
+	useTestService(t)
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var healthy atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(protocol.PeerHealth{Version: "test", DeviceID: "service"})
+	}))
+	defer server.Close()
+	dir := filepath.Join(t.TempDir(), "service config")
+	if err := config.Save(filepath.Join(dir, "uclip", "config.json"), &config.Config{DeviceID: "service", Port: server.Listener.Addr().(*net.TCPAddr).Port}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	task := filepath.Join(t.TempDir(), "task.xml")
+	if err := os.WriteFile(task, []byte(taskXML(`C:\uclip.exe`, "S-1-5-21-1", []string{"XDG_CONFIG_HOME=" + dir})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeSchtasks(t, `@if "%1"=="/Run" (echo run>>"`+runs+`"& exit /b 0)`+"\r\n"+`@type "`+task+`"`+"\r\n")
+	stopper := exec.Command(helper, "-test.run=TestHelperStopsUClip")
+	stopper.Env = append(os.Environ(), "UCLIP_TEST_STOP_EVENT="+windows.UTF16PtrToString(stopEvent))
+	output, err := stopper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	healthy.Store(true)
+	stopperStarted := make(chan error, 1)
+	go func() {
+		windows.WaitForSingleObject(h, 10_000)
+		err := stopper.Start()
+		stopperStarted <- err
+		if err == nil {
+			bufio.NewReader(output).ReadString('\n')
+			windows.WaitForSingleObject(h, 2_000)
+		}
+		healthy.Store(false)
+		windows.CloseHandle(h)
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(runs); err == nil {
+				restarted, _ := windows.CreateEvent(nil, 0, 0, stopEvent)
+				healthy.Store(true)
+				windows.WaitForSingleObject(restarted, 10_000)
+				healthy.Store(false)
+				windows.CloseHandle(restarted)
+				return
+			}
+		}
+	}()
+	if err := restart(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopperStarted; err != nil {
+		t.Fatal(err)
+	}
+	if err := stopper.Wait(); err != nil {
+		t.Fatalf("uclip stop failed: %v", err)
+	}
+	if running, err := serviceRunning(); err != nil || running {
+		t.Fatalf("uclip stop succeeded, but UClip is running: %v, %v", running, err)
+	}
+}
+
+func TestStopDuringAnUpgradeKeepsUClipStopped(t *testing.T) {
+	stopDuringRestart(t, func() error { return restartUpgradedServices(`C:\uclip.exe`) })
 }
 
 func TestStartRecognizesTheTaskInAnotherSession(t *testing.T) {
