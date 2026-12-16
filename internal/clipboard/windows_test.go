@@ -252,3 +252,40 @@ func TestWindowsClipboardWaitReportsCancellation(t *testing.T) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}
 }
+
+func TestWindowsChangeWhileClipboardBusyIsReportedOnce(t *testing.T) {
+	b := disposableClipboard(t)
+	copyFromAnotherApp(t, "before", nil)
+	held := make(chan struct{})
+	change := make(chan struct{})
+	holder := make(chan error, 1)
+	go func() {
+		holder <- withOwnedClipboard(context.Background(), func() error {
+			close(held)
+			<-change
+			procEmptyClipboard.Call()
+			return setData(cfUnicodeText, utf16Bytes("changed while busy"))
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-holder:
+		t.Fatalf("hold clipboard: %v", err)
+	}
+	read := make(chan *protocol.ClipboardItem, 1)
+	go func() {
+		item, _ := b.Read(context.Background())
+		read <- item
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(change)
+	if err := <-holder; err != nil {
+		t.Fatal(err)
+	}
+	if item := <-read; item == nil || string(item.Data) != "changed while busy" {
+		t.Fatalf("read %v", item)
+	}
+	if item := b.next(context.Background()); item != nil {
+		t.Fatalf("change read while busy was reported again as %q", item.Data)
+	}
+}
