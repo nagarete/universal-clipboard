@@ -91,6 +91,9 @@ func TestReplaceRunningExecutableKeepsUserFiles(t *testing.T) {
 		}
 	}
 	for _, version := range []string{"v1", "v2", "v3"} {
+		if version == "v3" {
+			removeOldCopies(filepath.Join(dir, "uclip-test.exe"))
+		}
 		candidate := filepath.Join(t.TempDir(), "uclip.exe")
 		if err := os.WriteFile(candidate, []byte(version), 0755); err != nil {
 			t.Fatal(err)

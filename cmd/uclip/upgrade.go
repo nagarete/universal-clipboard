@@ -158,7 +158,8 @@ func removeOldCopies(bin string) {
 		if err := os.Remove(filepath.Join(stage, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if os.Remove(marker) == nil {
+		remaining, err := os.ReadDir(stage)
+		if err == nil && len(remaining) == 1 && remaining[0].Name() == completedUpgradeMarker && os.Remove(marker) == nil {
 			os.Remove(stage)
 		}
 	}

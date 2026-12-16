@@ -408,6 +408,11 @@ func addPlatformCommands(cmd *cli.Command) {
 	up.Before = serviceMode
 }
 
+func openServiceLog(path string) (*os.File, error) {
+	os.Rename(path, strings.TrimSuffix(path, ".log")+".old.log")
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+}
+
 func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	if encoded := c.StringSlice("task-env"); len(encoded) > 0 {
 		if err := applyTaskEnv(encoded); err != nil {
@@ -434,8 +439,7 @@ func serviceMode(ctx context.Context, c *cli.Command) (context.Context, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return ctx, err
 	}
-	os.Rename(path, strings.TrimSuffix(path, ".log")+".old.log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := openServiceLog(path)
 	if err != nil {
 		return ctx, err
 	}
@@ -496,7 +500,7 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 		return err
 	}
 	setupComplete("Desktop sync starts automatically at login.",
-		"Status  uclip status", `Logs    Get-Content -Wait "`+logPath()+`"`)
+		"Status  "+statusCommand(cfg.Port), `Logs    Get-Content -Wait "`+logPath()+`"`)
 	return nil
 }
 
