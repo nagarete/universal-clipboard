@@ -249,13 +249,15 @@ func stopService() (bool, error) {
 	return true, fmt.Errorf("UClip is still stopping. Check %s", logPath())
 }
 
+var errRunningElsewhere = errors.New("UClip is running in the foreground or another Windows session. Stop uclip up with Ctrl+C or run uclip stop from the desktop session")
+
 func checkForeground(ctx context.Context, port int) error {
 	running, err := serviceRunning()
 	if err != nil {
 		return err
 	}
 	if !running && daemonHealth(ctx, fmt.Sprintf("127.0.0.1:%d", port)).DeviceID != "" {
-		return errors.New("stop the foreground uclip up with Ctrl+C before changing sync settings")
+		return errRunningElsewhere
 	}
 	return nil
 }
@@ -314,7 +316,7 @@ func manageService(action string) error {
 			return err
 		}
 		if taskServiceRunning(task) {
-			return errors.New("UClip is still running in another Windows session. Run uclip stop from the desktop session")
+			return errRunningElsewhere
 		}
 		return nil
 	}
@@ -462,7 +464,7 @@ func restartUpgradedServices(bin string) error {
 	if !running {
 		task, err := queryTask(taskName())
 		if err == nil && bytes.Contains(task, []byte(installID(bin))) && taskServiceRunning(task) {
-			return errors.New("UClip is still running the previous version in another Windows session. Run uclip stop and uclip start from the desktop session")
+			return errors.New("The previous version is running in the foreground or another Windows session. Press Ctrl+C and rerun uclip up, or run uclip stop and uclip start from the desktop session")
 		}
 		return nil
 	}

@@ -322,8 +322,8 @@ func TestSetupNeedsThePortAndTheServiceDeviceID(t *testing.T) {
 	}))
 	defer server.Close()
 	cfg := &config.Config{Port: server.Listener.Addr().(*net.TCPAddr).Port, DeviceID: "service"}
-	if err := checkForeground(context.Background(), cfg.Port); err == nil {
-		t.Fatal("setup would start UClip on a port another UClip uses")
+	if err := checkForeground(context.Background(), cfg.Port); err == nil || !strings.Contains(err.Error(), "another Windows session") {
+		t.Fatalf("setup returned %v while another UClip uses the port", err)
 	}
 	h, err := windows.CreateEvent(nil, 0, 0, stopEvent)
 	if h == 0 {
@@ -383,10 +383,10 @@ func serviceInOtherSession(t *testing.T, bin, deviceID string) string {
 func TestStopAndUpgradeReportUClipInAnotherSession(t *testing.T) {
 	bin := `C:\uclip.exe`
 	serviceInOtherSession(t, bin, "service")
-	if err := manageService("stop"); err == nil || !strings.Contains(err.Error(), "another Windows session") {
+	if err := manageService("stop"); err == nil || !strings.Contains(err.Error(), "another Windows session") || !strings.Contains(err.Error(), "Ctrl+C") {
 		t.Errorf("stop returned %v while UClip runs in another session", err)
 	}
-	if err := restartUpgradedServices(bin); err == nil || !strings.Contains(err.Error(), "another Windows session") {
+	if err := restartUpgradedServices(bin); err == nil || !strings.Contains(err.Error(), "another Windows session") || !strings.Contains(err.Error(), "Ctrl+C") {
 		t.Errorf("upgrade returned %v while UClip runs in another session", err)
 	}
 }
