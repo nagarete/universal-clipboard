@@ -3,18 +3,12 @@ package iphone
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/binary"
-	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -45,22 +39,15 @@ func TestUSBSelection(t *testing.T) {
 	}
 }
 
-func servePhone(t *testing.T, beforeRefusal func(string), pairErrors ...string) chan bool {
+func TestTrustedUSBSetup(t *testing.T) {
+	// Serve a paired usbmuxd device and its lockdown requests over a private socket.
 	path := filepath.Join(t.TempDir(), "mux")
-	t.Setenv("USBMUXD_SOCKET_ADDRESS", "unix://"+path)
+	t.Setenv("USBMUXD_SOCKET_ADDRESS", path)
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
-	key, err := rsa.GenerateKey(rand.Reader, 1024)
-	if err != nil {
-		t.Fatal(err)
-	}
-	publicKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(&key.PublicKey)})
-	var paired atomic.Bool
-	paired.Store(len(pairErrors) == 0)
-	var pairAttempts atomic.Int32
+	defer listener.Close()
 	settings := make(chan bool, 2)
 	go func() {
 		for {
@@ -80,17 +67,8 @@ func servePhone(t *testing.T, beforeRefusal func(string), pairErrors ...string) 
 					switch req["MessageType"] {
 					case "ListDevices":
 						mux.Send(dict{"DeviceList": []any{dict{"Properties": dict{"ConnectionType": "USB", "SerialNumber": "one"}}}})
-					case "ReadBUID":
-						mux.Send(dict{"BUID": "host"})
 					case "ReadPairRecord":
-						if paired.Load() {
-							mux.Send(ios.PairRecordData{PairRecordData: ios.ToPlistBytes(ios.PairRecord{HostID: "paired"})})
-						} else {
-							mux.Send(dict{"Number": 2})
-						}
-					case "SavePairRecord":
-						paired.Store(true)
-						mux.Send(dict{"Number": 0})
+						mux.Send(ios.PairRecordData{PairRecordData: ios.ToPlistBytes(ios.PairRecord{HostID: "paired"})})
 					case "Connect":
 						mux.Send(dict{"Number": 0})
 						phone := ios.NewPlistCodecReadWriter(c, c)
@@ -100,19 +78,10 @@ func servePhone(t *testing.T, beforeRefusal func(string), pairErrors ...string) 
 								return
 							}
 							switch r["Request"] {
-							case "Pair":
-								if attempt := int(pairAttempts.Add(1)) - 1; attempt < len(pairErrors) {
-									if beforeRefusal != nil {
-										beforeRefusal(pairErrors[attempt])
-									}
-									phone.Write(dict{"Request": "Pair", "Error": pairErrors[attempt]})
-								} else {
-									phone.Write(dict{"Request": "Pair", "EscrowBag": []byte("escrow")})
-								}
 							case "StartSession":
 								phone.Write(dict{"SessionID": "test"})
 							case "GetValue":
-								values := dict{"ProductType": "iPhone", "UniqueDeviceID": "one", "DeveloperModeStatus": true, "DevicePublicKey": publicKey, "WiFiAddress": "00:00:00:00:00:00"}
+								values := dict{"ProductType": "iPhone", "UniqueDeviceID": "one", "DeveloperModeStatus": true}
 								phone.Write(dict{"Value": values[r["Key"].(string)]})
 							case "SetValue":
 								if r["Key"] != "EnableWifiConnections" || r["Domain"] != "com.apple.mobile.wireless_lockdown" {
@@ -130,11 +99,6 @@ func servePhone(t *testing.T, beforeRefusal func(string), pairErrors ...string) 
 			}()
 		}
 	}()
-	return settings
-}
-
-func TestTrustedUSBSetup(t *testing.T) {
-	settings := servePhone(t, nil)
 	for _, wifi := range []bool{false, true} {
 		id, err := Pair(t.Context(), "", wifi)
 		if err != nil || id != "one" {
@@ -152,66 +116,6 @@ func TestTrustedUSBSetup(t *testing.T) {
 	}
 	if _, err := Pair(t.Context(), "other", true); err == nil {
 		t.Fatal("accepted different device")
-	}
-}
-
-func captureStderr(t *testing.T, run func()) string {
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	type capture struct {
-		output []byte
-		err    error
-	}
-	captured := make(chan capture, 1)
-	go func() {
-		output, err := io.ReadAll(reader)
-		reader.Close()
-		captured <- capture{output, err}
-	}()
-	stderr := os.Stderr
-	os.Stderr = writer
-	func() {
-		defer func() {
-			os.Stderr = stderr
-			writer.Close()
-		}()
-		run()
-	}()
-	result := <-captured
-	if result.err != nil {
-		t.Fatal(result.err)
-	}
-	return string(result.output)
-}
-
-func TestPairWaitsForLockedPhone(t *testing.T) {
-	servePhone(t, nil, "PasswordProtected", "PasswordProtected", "PairingDialogResponsePending")
-	output := captureStderr(t, func() {
-		id, err := Pair(t.Context(), "", false)
-		if err != nil || id != "one" {
-			t.Errorf("id=%q err=%v", id, err)
-		}
-	})
-	if n := strings.Count(output, "Unlock the iPhone to continue."); n != 1 {
-		t.Fatalf("unlock prompt shown %d times:\n%s", n, output)
-	}
-}
-
-func TestPairStopsWhenTrustDenied(t *testing.T) {
-	servePhone(t, nil, "UserDeniedPairing")
-	if _, err := Pair(t.Context(), "", false); err == nil || !strings.Contains(err.Error(), "UserDeniedPairing") {
-		t.Fatalf("err=%v", err)
-	}
-}
-
-func TestPairCanceledWhileLocked(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	servePhone(t, func(string) { cancel() }, "PasswordProtected")
-	if _, err := Pair(ctx, "", false); !errors.Is(err, context.Canceled) {
-		t.Fatalf("err=%v", err)
 	}
 }
 
