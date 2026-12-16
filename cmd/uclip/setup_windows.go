@@ -88,20 +88,13 @@ func taskArgs(bin string, env []string) string {
 }
 
 func setupEnv() ([]string, error) {
-	var env []string
-	for _, key := range taskEnvKeys {
-		value := os.Getenv(key)
-		if value == "" {
-			continue
-		}
-		if key == "XDG_CONFIG_HOME" {
-			absolute, err := filepath.Abs(value)
-			if err != nil {
-				return nil, fmt.Errorf("resolve XDG_CONFIG_HOME: %w", err)
-			}
-			value = absolute
-		}
-		env = append(env, key+"="+value)
+	configHome, err := filepath.Abs(filepath.Dir(filepath.Dir(config.DefaultPath())))
+	if err != nil {
+		return nil, fmt.Errorf("resolve the UClip config folder: %w", err)
+	}
+	env := []string{"XDG_CONFIG_HOME=" + configHome}
+	if socket := os.Getenv("TS_SOCKET"); socket != "" {
+		env = append(env, "TS_SOCKET="+socket)
 	}
 	return env, nil
 }
