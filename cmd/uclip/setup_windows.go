@@ -7,8 +7,14 @@ import (
 	"github.com/urfave/cli/v3"
 )
 
-// Windows has no background service yet. Run uclip up in a terminal.
-func manageService(string) error { return errNoService }
+var errNoBackgroundSync = errors.New("background sync is not available on Windows yet. Run uclip up to sync in the foreground")
+
+func manageService(action string) error {
+	if action == "start" {
+		return errNoBackgroundSync
+	}
+	return errNoService
+}
 
 func setupFlags() []cli.Flag           { return nil }
 func addPlatformCommands(*cli.Command) {}
@@ -18,7 +24,7 @@ func setPhoneSync(string, bool, bool) error {
 }
 
 func runSetup(context.Context, *cli.Command) error {
-	return errors.New("background sync is not available on Windows yet. Run uclip up to sync in the foreground")
+	return errNoBackgroundSync
 }
 
 func restartUpgradedServices(string) error { return nil }
