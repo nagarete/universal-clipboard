@@ -41,7 +41,7 @@ var taskName = func() string {
 
 var taskEnvKeys = []string{"XDG_CONFIG_HOME", "TS_SOCKET"}
 
-var taskEnvArg = regexp.MustCompile(`--task-env=([A-Za-z0-9_-]+)`)
+var taskEnvToken = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 var errAddrInUse error = windows.WSAEADDRINUSE
 
@@ -117,11 +117,34 @@ func applyTaskEnv(encoded []string) error {
 	return nil
 }
 
+var errUnknownTask = errors.New("the UClip task does not run uclip up --service. Run uclip setup again")
+
+func taskEnvTokens(task []byte) ([]string, error) {
+	_, rest, opened := bytes.Cut(task, []byte("<Arguments>"))
+	arguments, _, closed := bytes.Cut(rest, []byte("</Arguments>"))
+	if !opened || !closed {
+		return nil, errUnknownTask
+	}
+	args, err := windows.DecomposeCommandLine(html.UnescapeString(string(arguments)))
+	if err != nil || len(args) < 4 || args[0] != "--headless" || !slices.Equal(args[2:4], []string{"up", "--service"}) {
+		return nil, errUnknownTask
+	}
+	var encoded []string
+	for _, arg := range args[4:] {
+		token, ok := strings.CutPrefix(arg, "--task-env=")
+		if !ok || !taskEnvToken.MatchString(token) {
+			return nil, errUnknownTask
+		}
+		encoded = append(encoded, token)
+	}
+	return encoded, nil
+}
+
 func useTaskEnv(task []byte) error {
 	os.Unsetenv("XDG_CONFIG_HOME")
-	var encoded []string
-	for _, match := range taskEnvArg.FindAllSubmatch(task, -1) {
-		encoded = append(encoded, string(match[1]))
+	encoded, err := taskEnvTokens(task)
+	if err != nil {
+		return err
 	}
 	return applyTaskEnv(encoded)
 }
@@ -292,7 +315,7 @@ func lockService() (func(), error) {
 				runtime.UnlockOSThread()
 			}, nil
 		case uint32(windows.WAIT_TIMEOUT):
-			err = errors.New("another uclip command is still stopping or restarting UClip. Try again")
+			err = errors.New("another uclip command is still starting, stopping or restarting UClip. Try again")
 		default:
 			err = waitErr
 		}
@@ -313,6 +336,10 @@ func checkForeground(ctx context.Context, port int) error {
 		return errRunningElsewhere
 	}
 	return nil
+}
+
+func mayStillStart(err error) error {
+	return fmt.Errorf("%w. Its login task may still start UClip, so run uclip stop if it should stay stopped. Check %s", err, logPath())
 }
 
 const (
@@ -349,6 +376,9 @@ func startService(ctx context.Context, cfg *config.Config) error {
 		}
 		select {
 		case <-ctx.Done():
+			if runs > 0 {
+				return mayStillStart(ctx.Err())
+			}
 			return ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
@@ -356,7 +386,7 @@ func startService(ctx context.Context, cfg *config.Config) error {
 	if runErr != nil && !started {
 		return runErr
 	}
-	return fmt.Errorf("UClip did not start. Check %s", logPath())
+	return mayStillStart(errors.New("UClip did not start in time"))
 }
 
 func restartService(start bool) error {
@@ -380,12 +410,12 @@ func restartService(start bool) error {
 }
 
 func manageService(action string) error {
+	unlock, err := lockService()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if action == "stop" {
-		unlock, err := lockService()
-		if err != nil {
-			return err
-		}
-		defer unlock()
 		stopped, err := stopService()
 		if err != nil || stopped {
 			return err
@@ -516,13 +546,7 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 	if err := os.WriteFile(path, utf16File(taskXML(bin, account.Uid, env)), 0600); err != nil {
 		return err
 	}
-	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", path, "/F"); err != nil {
-		return err
-	}
-	if _, err := stopService(); err != nil {
-		return err
-	}
-	if err := startService(ctx, cfg); err != nil {
+	if err := replaceService(ctx, cfg, path); err != nil {
 		return err
 	}
 	warnSharedPairing()
@@ -532,6 +556,21 @@ func runSetup(ctx context.Context, c *cli.Command) error {
 		return nil
 	}
 	return phoneSetupComplete(cfg, true, false, wifi, reuse, logs)
+}
+
+func replaceService(ctx context.Context, cfg *config.Config, task string) error {
+	unlock, err := lockService()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := schtasks("/Create", "/TN", taskName(), "/XML", task, "/F"); err != nil {
+		return err
+	}
+	if _, err := stopService(); err != nil {
+		return err
+	}
+	return startService(ctx, cfg)
 }
 
 func utf16File(text string) []byte {
