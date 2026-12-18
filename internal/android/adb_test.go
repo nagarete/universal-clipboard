@@ -385,3 +385,25 @@ func TestXiaomiDiagnosticOverSharedServer(t *testing.T) {
 		})
 	}
 }
+
+func TestUnreachableDirectWiFiLeavesServerUnconnected(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := ln.Addr().String()
+	ln.Close()
+	fakeServer(t, func(id, cmd string) string {
+		if cmd != "host:devices" {
+			t.Errorf("asked the adb server for %s", cmd)
+		}
+		return ""
+	})
+	if _, err := hostKey(true); err != nil {
+		t.Fatal(err)
+	}
+	f := finder{pairing: Pairing{Serial: "paired", Address: address}}
+	if c, _, _ := f.find(t.Context()); c != nil {
+		t.Fatal("connected to an unreachable phone")
+	}
+}

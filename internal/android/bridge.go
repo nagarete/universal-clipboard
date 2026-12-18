@@ -138,16 +138,27 @@ func (f *finder) find(ctx context.Context) (connection, string, error) {
 		f.lastConnect = time.Now()
 		// Try the direct identity first. Asking a newly started server to
 		// connect first can trigger a second debugging prompt on the phone.
-		if shared == nil || HasDirectKey() {
+		directTrusted := HasDirectKey()
+		if shared == nil || directTrusted {
 			c, err := f.match(ctx, device{transport: f.pairing.Address})
 			if c != nil {
 				return c, "Wi-Fi", nil
 			}
 			if errors.Is(err, errTrust) {
 				lastErr = err
+				directTrusted = false
 			}
 		}
-		if shared != nil {
+		if directTrusted && f.diagnostic != nil {
+			c, err := f.match(ctx, device{transport: f.pairing.Address, shared: shared})
+			if c != nil {
+				return c, "Wi-Fi", nil
+			}
+			if err != nil && lastErr == nil {
+				lastErr = err
+			}
+		}
+		if shared != nil && !directTrusted {
 			reconnect, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
 			for _, d := range list {
