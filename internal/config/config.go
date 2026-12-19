@@ -33,6 +33,7 @@ type Config struct {
 	PullOnStart     bool     `json:"pull_on_start"`
 	IPhoneEnabled   bool     `json:"iphone_enabled"`  // local iPhone helper API
 	AndroidEnabled  bool     `json:"android_enabled"` // Android sync over adb in the daemon
+	PhonesOnDemand  bool     `json:"phones_on_demand,omitempty"`
 }
 
 // DefaultPath returns ~/.config/uclip/config.json.

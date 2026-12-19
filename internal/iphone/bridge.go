@@ -163,35 +163,47 @@ func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, 
 			}
 		case <-ticker.C: // Also detect a silently broken Wi-Fi connection.
 		}
-		info, err := request(pull("allPromised"))
+		latest, text, err := newText(request, seen)
 		if err != nil {
-			return errors.New("could not check the iPhone pasteboard")
+			return err
 		}
-		if info.revision == seen {
-			continue
-		}
-		seen = info.revision
-		if !info.offersText() {
-			continue
-		}
-		// Resolving secondary rich representations can stall Notes for a minute.
-		data, err := request(pull("promiseSecondary"))
-		if err != nil {
-			return errors.New("could not read the iPhone pasteboard")
-		}
-		text := data.text()
-		if text == "" && data.listsTextAfterRichFormat() {
-			data, err = request(pull("allResolved"))
-			if err != nil {
-				return errors.New("could not read the iPhone pasteboard text")
-			}
-			text = data.text()
-		}
-		seen = data.revision
-		if text != "" && len(text) <= limit {
-			if client.Push(ctx, text) != nil {
-				return errors.New("could not send phone copy to the local UClip daemon")
-			}
+		seen = latest
+		if err := pushText(ctx, client, text, limit); err != nil {
+			return err
 		}
 	}
+}
+
+func newText(request requestFunc, seen revision) (revision, string, error) {
+	info, err := request(pull("allPromised"))
+	if err != nil {
+		return seen, "", errors.New("could not check the iPhone pasteboard")
+	}
+	if info.revision == seen || !info.offersText() {
+		return info.revision, "", nil
+	}
+	// Resolving secondary rich representations can stall Notes for a minute.
+	data, err := request(pull("promiseSecondary"))
+	if err != nil {
+		return seen, "", errors.New("could not read the iPhone pasteboard")
+	}
+	text := data.text()
+	if text == "" && data.listsTextAfterRichFormat() {
+		data, err = request(pull("allResolved"))
+		if err != nil {
+			return seen, "", errors.New("could not read the iPhone pasteboard text")
+		}
+		text = data.text()
+	}
+	return data.revision, text, nil
+}
+
+func pushText(ctx context.Context, client phone.Client, text string, limit int) error {
+	if text == "" || len(text) > limit {
+		return nil
+	}
+	if client.Push(ctx, text) != nil {
+		return errors.New("could not send phone copy to the local UClip daemon")
+	}
+	return nil
 }

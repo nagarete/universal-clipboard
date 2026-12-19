@@ -265,19 +265,24 @@ func pairRecord(ctx context.Context, id string) (ios.PairRecord, error) {
 }
 
 func wireless(ctx context.Context, id string) (net.Conn, error) {
+	conn, _, err := discover(ctx, id)
+	return conn, err
+}
+
+func discover(ctx context.Context, id string) (net.Conn, string, error) {
 	record, err := pairRecord(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	resolver, err := zeroconf.NewResolver()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	entries := make(chan *zeroconf.ServiceEntry, 16)
 	if err := resolver.Browse(ctx, "_apple-mobdev2._tcp", "local.", entries); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	for entry := range entries {
 		for _, ip := range append(entry.AddrIPv4, entry.AddrIPv6...) {
@@ -292,11 +297,11 @@ func wireless(ctx context.Context, id string) (net.Conn, error) {
 				// The resolver may already be blocked delivering more entries.
 				for range entries {
 				}
-				return conn, nil
+				return conn, ip.String(), nil
 			}
 		}
 	}
-	return nil, errors.New("paired iPhone unavailable over Wi-Fi")
+	return nil, "", errors.New("paired iPhone unavailable over Wi-Fi")
 }
 
 func wirelessProxy(ctx context.Context, host, id string, record ios.PairRecord) (net.Conn, error) {
