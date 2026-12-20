@@ -18,7 +18,7 @@ import java.util.Base64;
  * Android primary clip over stdin and stdout, one line per message:
  *
  *   phone -> computer   "READY", "CLIP <base64 utf-8>", "PONG", "AWAKE", "ASLEEP", "ERR <reason>"
- *   computer -> phone   "SET <base64 utf-8>", "PING"
+ *   computer -> phone   "SET <base64 utf-8>", "RESEND <age millis> <base64 utf-8>", "PING"
  *
  * Android may display a clipboard access notice for the shell user.
  */
@@ -127,6 +127,17 @@ public final class Server {
         last = text;
     }
 
+    private synchronized void resend(long ageMillis, String text) throws Exception {
+        ClipData clip = (ClipData) call(getClip, null);
+        long copiedAt = clip == null ? 0 : clip.getDescription().getTimestamp();
+        if (copiedAt > System.currentTimeMillis() - ageMillis) {
+            last = null;
+            onChanged();
+            return;
+        }
+        write(text);
+    }
+
     private synchronized void send(String line) {
         out.println(line);
         out.flush();
@@ -181,6 +192,13 @@ public final class Server {
                     write(new String(DEC.decode(line.substring(4).trim()), StandardCharsets.UTF_8));
                 } catch (Exception e) {
                     // Binder can reject a single large transaction. Keep listening.
+                    send("ERR write " + e.getClass().getSimpleName());
+                }
+            } else if (line.startsWith("RESEND ")) {
+                try {
+                    String[] parts = line.split(" ", 3);
+                    resend(Long.parseLong(parts[1]), new String(DEC.decode(parts[2].trim()), StandardCharsets.UTF_8));
+                } catch (Exception e) {
                     send("ERR write " + e.getClass().getSimpleName());
                 }
             } else if (line.equals("PING")) {

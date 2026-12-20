@@ -61,8 +61,10 @@ func Run(ctx context.Context, p Pairing, port, limit int) error {
 			var ready bool
 			ready, err = session(ctx, transport, f.diagnostic, p.Serial, link, fmt.Sprintf("http://127.0.0.1:%d", port), limit, resend)
 			transport.Close()
-			if ready && ctx.Err() == nil && errors.As(err, &resend) {
+			var failed *undeliveredCopy
+			if ready && ctx.Err() == nil && errors.As(err, &failed) {
 				log.Printf("android: %v, reconnecting to send the copy again", err)
+				resend = failed
 				f = finder{pairing: p}
 				err = nil
 			} else if ready {
@@ -348,8 +350,9 @@ func syncText(ctx context.Context, send func(string) error, lines <-chan string,
 	log.Printf("android: connected via %s, ready for copy and paste", link)
 
 	if resend != nil && time.Since(resend.copiedAt) < resendDeadline {
-		if err := sendCopy(send, resend.text, resend.copiedAt); err != nil {
-			return err
+		age := time.Since(resend.copiedAt).Milliseconds()
+		if err := send(fmt.Sprintf("RESEND %d %s", age, base64.StdEncoding.EncodeToString([]byte(resend.text)))); err != nil {
+			return fmt.Errorf("write to phone: %w", err)
 		}
 	}
 	return exchange(ctx, client, send, lines, copies, limit)

@@ -289,14 +289,20 @@ func TestFailedCopyIsSentAgainAfterReconnect(t *testing.T) {
 		t.Fatalf("lost the copy: %v", err)
 	}
 
-	for age, want := range map[time.Duration]int{0: 1, resendDeadline: 0} {
+	for age, want := range map[time.Duration]int{time.Minute: 1, resendDeadline: 0} {
 		lines := make(chan string)
 		close(lines)
 		var sent []string
 		failed.copiedAt = time.Now().Add(-age)
 		syncText(ctx, func(line string) error { sent = append(sent, line); return nil }, lines, url, 1024, "Wi-Fi", failed)
-		if len(sent) != want || want == 1 && sent[0] != "SET b2s=" {
+		if len(sent) != want || want == 1 && (!strings.HasPrefix(sent[0], "RESEND 60") || !strings.HasSuffix(sent[0], " b2s=")) {
 			t.Errorf("copy from %s ago: sent %q", age, sent)
 		}
+	}
+
+	failed.copiedAt = time.Now()
+	err := syncText(ctx, func(string) error { return io.ErrClosedPipe }, nil, url, 1024, "Wi-Fi", failed)
+	if again := (*undeliveredCopy)(nil); err == nil || errors.As(err, &again) {
+		t.Fatalf("a copy that failed twice would reconnect again: %v", err)
 	}
 }
