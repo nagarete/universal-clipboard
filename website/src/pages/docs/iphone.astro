@@ -21,7 +21,7 @@ import Docs from '../../layouts/Docs.astro';
     <h2>Connect only when you copy (experimental)</h2>
     <p>UClip can listen for the Bluetooth signal your iPhone sends to your other Apple devices after a copy, then connect over Wi-Fi only to sync it. Turn on <strong>Settings → General → AirPlay &amp; Continuity → Handoff</strong>. The iPhone may only send this signal when another device uses the same Apple account.</p>
     <p>On Linux, set <code>Experimental = true</code> under <code>[General]</code> in <code>/etc/bluetooth/main.conf</code> and restart Bluetooth. Add <code>"phones_on_demand": true</code> to <code>~/.config/uclip/config.json</code>, then run <code>uclip stop</code> and <code>uclip start</code>.</p>
-    <p>A sleeping iPhone can be unreachable. UClip keeps the newest copy from the computer and sends it when the iPhone is reachable again. If the iPhone clipboard changed in the meantime, UClip leaves it alone.</p>
+    <p>A sleeping iPhone can be unreachable. UClip keeps the newest copy from the computer and sends it when the iPhone is reachable again. If the iPhone clipboard changed in the meantime, UClip keeps the iPhone copy and sends it to the computer instead.</p>
   </section>
 
   <section id="verify">

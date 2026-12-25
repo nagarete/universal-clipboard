@@ -128,6 +128,14 @@ func TestVisitSyncsOnlyNewCopies(t *testing.T) {
 	if got := text(); got != "copied while away" {
 		t.Fatalf("a waiting copy replaced a newer iPhone copy: %q", got)
 	}
+	select {
+	case got := <-pushed:
+		if got != "copied while away" {
+			t.Fatalf("sent %q to the computer", got)
+		}
+	default:
+		t.Fatal("the newer iPhone copy never reached the computer")
+	}
 	visit(phone.Job{Text: "next copy from the computer", Late: true})
 	if got := text(); got != "next copy from the computer" {
 		t.Fatalf("a later waiting copy was dropped: %q", got)

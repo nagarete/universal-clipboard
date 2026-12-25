@@ -137,9 +137,9 @@ func (v *visitor) sync(ctx context.Context, request requestFunc, job phone.Job) 
 				return errors.New("could not read the iPhone pasteboard revision")
 			}
 			if info.revision != v.seen {
-				v.seen = info.revision
 				log.Print("iphone: dropped the waiting copy, the iPhone clipboard changed while it was unreachable")
-				return nil
+				_, err := v.fetch(ctx, request)
+				return err
 			}
 		}
 		result, err := request(setText(job.Text))
@@ -160,16 +160,25 @@ func (v *visitor) sync(ctx context.Context, request requestFunc, job phone.Job) 
 		v.seen = info.revision
 		return nil
 	}
-	latest, text, err := newText(request, v.seen)
+	found, err := v.fetch(ctx, request)
 	if err != nil {
 		return err
 	}
-	if err := pushText(ctx, v.client, text, v.limit); err != nil {
-		return err
-	}
-	v.filter.result(latest != v.seen)
-	v.seen = latest
+	v.filter.result(found)
 	return nil
+}
+
+func (v *visitor) fetch(ctx context.Context, request requestFunc) (bool, error) {
+	latest, text, err := newText(request, v.seen)
+	if err != nil {
+		return false, err
+	}
+	if err := pushText(ctx, v.client, text, v.limit); err != nil {
+		return false, err
+	}
+	found := latest != v.seen
+	v.seen = latest
+	return found, nil
 }
 
 func (v *visitor) dial(ctx context.Context) (net.Conn, error) {
